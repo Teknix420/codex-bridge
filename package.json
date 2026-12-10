@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code plugin: hand tasks to the local Codex CLI.",
+  "scripts": {
+    "start": "node server/server.js",
+    "test": "node test/smoke.js --no-codex",
+    "test:codex": "node test/smoke.js && node test/worktree.js && node test/extras.js"
+  },
+  "engines": { "node": ">=18" }
+}

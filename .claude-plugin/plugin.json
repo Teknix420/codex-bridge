@@ -1,0 +1,7 @@
+{
+  "name": "codex-bridge",
+  "version": "0.1.0",
+  "description": "Hand coding and image tasks to the Codex CLI on this PC: background task queue, worktree isolation, shared Claude/Codex memory, usage floor, review step, rollback.",
+  "author": { "name": "Pastor Gray" },
+  "keywords": ["codex", "delegation", "mcp", "task-queue", "images"]
+}

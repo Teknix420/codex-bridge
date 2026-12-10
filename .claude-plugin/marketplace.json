@@ -1,0 +1,13 @@
+{
+  "name": "codex-bridge-local",
+  "owner": { "name": "Pastor Gray" },
+  "metadata": { "description": "Local marketplace for the CodexBridge plugin.", "version": "0.1.0" },
+  "plugins": [
+    {
+      "name": "codex-bridge",
+      "description": "Hand coding and image tasks to the Codex CLI on this PC.",
+      "version": "0.1.0",
+      "source": "./"
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+---
+name: codex-bridge
+description: Use whenever you might hand work to Codex (OpenAI's coding agent on this PC) through the codex-bridge tools - delegating coding, tests, reviews, investigations or image generation, checking on Codex tasks, reviewing Codex output, or reading/writing the memory shared with Codex. Covers when to route work to Codex, effort choice, the usage floor, the review step, and shared memory.
+---
+
+# Working with Codex through CodexBridge
+
+CodexBridge runs the Codex CLI on the user's PC in the background. You assign a task, keep
+working, then review and test what Codex did before telling anyone it is done. You stay
+responsible for the result.
+
+## 1. Before assigning: check usage
+
+Call `codex_limits` before planning more than one Codex task, and whenever a tool result
+carries a `usage_warning`.
+- `can_start_tasks: false` (under the floor, default 5% left): do not use Codex. Do the work
+  yourself, and tell the user Codex is paused until the reset time it gives.
+- Under the warning level (default 15%): use Codex only for the jobs that gain most from it.
+- The figure is exact as of `as_of`; it refreshes whenever any Codex session runs a turn.
+
+## 2. Should Codex do it?
+
+Good for Codex:
+- Well-specified, self-contained coding jobs: a feature to a clear spec, a bug with a repro,
+  writing tests, mechanical refactors, porting code, boilerplate.
+- Parallel work: independent pieces you can hand out while you do something else
+  (use `isolation: "worktree"` so they don't collide).
+- A second opinion: `template: "review"` or `"investigate"` (read-only).
+- Images: `codex_image` (Codex has a built-in image model).
+
+Keep for yourself:
+- Work that needs this conversation's context, the user's judgement, or back-and-forth.
+- Tiny edits (faster to do than to brief), and anything touching secrets, production,
+  publishing, or messages to people.
+- When usage is under the floor.
+
+## 3. Writing the brief
+
+Codex sees only your prompt plus shared memory. Include: the goal, the exact files or area,
+constraints (style, what not to touch), and how to verify (the test command). Ask for one
+thing per task. Always pass `cwd` as an absolute path inside an approved folder; if a folder is
+refused, ask the user to add it to `allowed_folders` in `~/.codex-bridge/config.json` (you
+cannot change that file through the tools, by design).
+
+## 4. Effort
+
+| effort | use for |
+|---|---|
+| `low` | trivial edits, renames, simple tests, most images |
+| `medium` (default) | normal features and bug fixes |
+| `high` | hard bugs, design-heavy or cross-cutting changes, reviews |
+| `xhigh` | only when a high-effort attempt already failed or the problem is truly hard |
+
+Templates (`codex_templates`) set sensible effort and sandbox: `bugfix`, `feature`, `tests`,
+`refactor`, `review` (read-only), `investigate` (read-only).
+
+## 5. Isolation and safety
+
+- `isolation: "worktree"` (repo with at least one commit): Codex works on branch
+  `codex/<task id>` in a separate worktree, and CodexBridge commits its changes there. Your
+  checkout is untouched. Merge after review; `codex_cleanup` removes the worktree.
+- Without a worktree, a snapshot is taken first; `codex_rollback` restores it.
+- `dry_run: true` makes Codex plan without changing anything.
+- If `codex_result` shows `PROTECTED_PATHS_CHANGED`, treat it as a red flag: inspect, and
+  roll back unless the user asked for that change.
+- Never pass `sandbox: "danger-full-access"` unless the user asked; it is refused unless their
+  config allows it for that folder.
+
+## 6. Waiting
+
+Tasks run in the background. Carry on with other work, then `codex_wait` (up to 540 s per
+call; call again while it is still running) or `codex_status`. Finished tasks for your folder
+are also announced at the start of your turns. Do not poll in a tight loop.
+
+## 7. Review (required)
+
+1. `codex_result`: read the report, commands run, files changed, git status/diff.
+2. Read the actual diff and run the tests or build yourself. For images, open each file and
+   compare it with the brief.
+3. Record it with `codex_review`: `approved` (say what you tested), `changes_requested`, or
+   `rejected`.
+4. For fixes, use `codex_followup` on the same task: it continues Codex's own conversation,
+   so it remembers what it did.
+Only after approval report the work as done, and say that Codex did it and how you checked it.
+
+## 8. Shared memory
+
+Notes live in `~/.codex-bridge/memory` (global, and per project/repo) and are injected into
+every Codex brief automatically.
+- Save lasting facts both agents should know with `memory_write` (conventions, build/test
+  commands, decisions, gotchas). Use `mode: "append"` for running lists.
+- Codex adds its own lines prefixed `MEMORY:`, saved to the `codex-learnings` note; each task
+  is also logged in `task-log`. Skim these with `memory_read` when starting on a project.
+- Never store secrets in memory.
+
+## 9. Images
+
+`codex_image` with `cwd` = the project. It picks the output folder and file names from an
+asset preset (`default`, `unreal`, `unity`, `godot`, `web`, or the user's own), or `out_dir`.
+Use `style` presets, `count` for options, `variation_of` to iterate on a favourite,
+`reference_images` for guidance, and `target_size` (e.g. `3000x3000`) to resize. Every image
+and its prompt are logged in `_codex_images.jsonl` beside the files. Ask for no text in images;
+add text yourself afterwards if needed.
+
+## 10. Troubleshooting
+
+`codex_selftest` checks the whole setup. A failed task: `codex_result` with
+`include_log: true`.

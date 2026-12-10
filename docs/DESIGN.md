@@ -1,0 +1,133 @@
+# CodexBridge design
+
+CodexBridge is a Claude Code plugin that lets any Claude session on this PC (project
+coordinators, threads, the desktop app, the CLI) hand work to the locally installed Codex CLI,
+track it, and review it. Claude stays responsible for the result: every Codex task ends in a
+Claude review.
+
+## Findings from this PC (2026-12-10)
+
+| Item | Finding |
+|---|---|
+| Codex CLI | `codex-cli 0.175.0`, npm global: `%APPDATA%\npm\node_modules\@openai\codex\bin\codex.js` |
+| Non-interactive mode | `codex exec` with prompt on stdin (`-`), `--json` event stream, `-o` final message file |
+| Model / effort | `-m <model>`, `-c model_reasoning_effort=low\|medium\|high\|xhigh` (config default: gpt-6.2-astra, medium) |
+| Sandbox | `-s read-only\|workspace-write\|danger-full-access`; network via `-c sandbox_workspace_write.network_access=` |
+| Approvals | `-c approval_policy="never"`: nothing ever waits for a click; anything the sandbox blocks just fails |
+| Follow-ups | `codex exec resume <session id>` continues the same Codex conversation |
+| Images | Codex's built-in image tool writes to `~/.codex/generated_images/<session id>/*.png` (1254x1254) |
+| Usage left | Every Codex turn logs `rate_limits` (used %, window, reset time) in `~/.codex/sessions/**/rollout-*.jsonl` |
+| `.git` in sandbox | `workspace-write` keeps `.git` read-only, so Codex cannot commit; CodexBridge commits for it |
+| Codex-side setup | **None required.** Every setting is passed per task on the command line |
+
+Not used: OpenAI's own `codex` plugin for Claude Code (`openai/codex-plugin-cc`, slash-command
+based). CodexBridge differs by exposing MCP tools (usable by coordinator and thread sessions,
+not just typed commands), a persistent cross-session queue, approved-folder allowlist, usage
+floor, shared memory, review gate, rollback and image pipeline.
+
+## Architecture
+
+```
+Claude session ──stdio MCP──> server/server.js ──spawn detached──> server/runner.js ──> codex exec
+      ▲                              │                                    │
+      │ hooks/notify.js              └──── ~/.codex-bridge/ (state) <─────┘
+      └──── notifications.jsonl            tasks/<id>/ task.json prompt.md events.jsonl
+                                                       stderr.log result.md runner.log
+                                           memory/ global/*.md projects/<slug>/*.md
+                                           worktrees/  config.json  notifications.jsonl
+```
+
+- **No dependencies.** Plain Node (>=18) implementing MCP's newline-delimited JSON-RPC.
+- **Tasks outlive sessions.** Each task gets a detached runner process; state is files on disk,
+  so any Claude session can check any task, and a closed session doesn't kill work.
+- **Queue.** Runners take a slot under a cross-process lock; `max_parallel` (default 2) run at
+  once, the rest wait as `queued`. A runner that dies is reported as failed, not stuck.
+- **Timeouts.** `task_timeout_minutes` (default 60) kills a runaway Codex process tree.
+
+## Task lifecycle
+
+`queued → running → succeeded | failed | cancelled`, then review: `pending → approved |
+changes_requested | rejected`.
+
+1. **Gate** (`prepare`): folder must be in `allowed_folders`; sandbox allowed for it; Codex usage
+   above the floor.
+2. **Brief**: preamble (rules, report format, `MEMORY:` convention) + shared memory + template +
+   the task.
+3. **Before running**: worktree created (isolation) or a snapshot commit stored under
+   `refs/codex-bridge/<id>` (rollback).
+4. **After running**: worktree changes committed to `codex/<id>`; images collected, renamed,
+   resized and indexed; `MEMORY:` lines saved; task logged; notification written.
+5. **Review**: Claude reads `codex_result`, checks the diff/tests/images, records `codex_review`
+   (approval requires saying what was tested), or sends `codex_followup`.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `codex_assign` | Start a coding task (effort, template, isolation, dry_run, sandbox, memory) |
+| `codex_image` | Generate images into the project (count, style, asset preset, variations, references, resize) |
+| `codex_followup` | Continue a finished task's Codex conversation |
+| `codex_status` / `codex_wait` | Track tasks (wait up to 540 s per call) |
+| `codex_result` | Report, commands, changed files, git diff vs base, images, protected-path flags |
+| `codex_review` | Record Claude's verdict |
+| `codex_cancel` / `codex_rollback` / `codex_cleanup` | Stop, undo, remove worktree |
+| `codex_limits` / `codex_usage` | Remaining allowance vs floor; token totals by task/effort |
+| `codex_templates` / `codex_selftest` | Template list; setup check |
+| `memory_read` / `memory_write` / `memory_delete` | Shared Claude/Codex notes |
+
+## Safety model
+
+- **Approved folders, one-time grant.** The user lists folders in `~/.codex-bridge/config.json`.
+  Tools can read but never change this file, so Claude cannot widen its own reach. No per-task
+  prompts: tasks run non-interactively inside that boundary.
+- **Sandbox per task.** `workspace-write` by default (writes only in the task folder, network off
+  unless the folder entry says `"network": true`). `danger-full-access` is refused unless the
+  folder entry has `"allow_full_access": true`.
+- **Protected paths.** Globs told to Codex as off-limits, and checked after the run;
+  `codex_result` flags any change as `PROTECTED_PATHS_CHANGED`.
+- **Rollback.** Snapshot (tracked + untracked files, respecting .gitignore) before each
+  non-worktree task in a git repo. Rollback restores it and removes files the task added; it
+  refuses when a later task touched the same repo unless forced.
+- **Dry run.** Read-only planning pass.
+- **Access control.** The MCP server speaks only over stdio to the Claude process that started
+  it; there is no network listener. Only Claude sessions on this PC with the plugin enabled can
+  submit tasks.
+
+## Usage floor
+
+`limits.js` reads the newest `rate_limits` snapshot from Codex's session logs (the same numbers
+Codex's `/status` shows), taking the tightest window and treating a window whose reset time has
+passed as fresh. New tasks are refused under `usage_floor_percent` (default 5) with the reset
+time; queued tasks re-check before starting. Under `usage_warn_percent` (default 15) results
+carry a warning. The snapshot refreshes whenever any Codex session (CLI or app) runs a turn; its
+age is reported.
+
+## Shared memory
+
+Markdown notes, one file per key, readable and editable by people too:
+`~/.codex-bridge/memory/global/*.md` and `memory/projects/<repo-slug>/*.md` (worktrees share
+their repo's notes). Injected into every brief (cap `memory.max_chars`, default 12000). Codex
+contributes via `MEMORY:` lines (saved to `codex-learnings`); every task and review is appended
+to `task-log`.
+
+## Routing (in the bundled skill)
+
+Codex: well-specified coding jobs, tests, refactors, parallel independent work, second-opinion
+reviews, images. Claude: anything needing the conversation's context or the user's judgement,
+tiny edits, secrets/production/publishing, and everything when Codex is under the floor.
+
+## Roadmap
+
+Phase 2
+- Task splitting: one call fans a plan out into parallel worktree tasks and merges the branches.
+- Auto test/lint: run the project's check command after each task and send one automatic
+  follow-up on failure.
+- PR creation from a reviewed worktree branch (asks the user first).
+- Cross-review mode: Codex reviews Claude's diff, or Claude reviews Codex's, as one call.
+- Cost/time estimate before large tasks, with an approval gate above a threshold.
+
+Phase 3
+- Local HTML dashboard (tasks, usage gauge, images gallery, memory browser).
+- Desktop toast notifications when tasks finish.
+- One-step installer that also registers the marketplace and enables the plugin.
+- Live usage refresh through Codex's app-server (`account/rateLimits/read`) instead of logs.
