@@ -77,7 +77,8 @@ changes_requested | rejected`.
 
 ## Safety model
 
-- **Approved folders, one-time grant.** The user lists folders in `~/.codex-bridge/config.json`.
+- **Approved folders, one-time grant.** The user lists folders in `~/.codex-bridge/config.json`,
+  by hand or with `folders.ps1` (needs a typed yes in an interactive terminal, so agents' non-interactive shells are refused).
   Tools can read but never change this file, so Claude cannot widen its own reach. No per-task
   prompts: tasks run non-interactively inside that boundary.
 - **Sandbox per task.** `workspace-write` by default (writes only in the task folder, network off
@@ -116,18 +117,33 @@ Codex: well-specified coding jobs, tests, refactors, parallel independent work, 
 reviews, images. Claude: anything needing the conversation's context or the user's judgement,
 tiny edits, secrets/production/publishing, and everything when Codex is under the floor.
 
+## Development helpers (v0.2)
+
+- **Auto test/lint.** `check_command` (per task, per folder or global) runs in the task folder
+  after Codex finishes. On failure the runner resumes the same Codex session once
+  (`check_retries`) with the failing output, then re-checks. The result is in `check`; a check
+  that still fails sets `CHECK_FAILED` in `codex_result`, it is never hidden.
+- **Parallel subtasks.** `codex_split` starts 2-8 worktree tasks from one commit, each told the
+  other parts exist. `codex_merge` merges their branches with `--no-ff` onto
+  `codex/merge-<group>` in a separate worktree, leaves conflicting branches out (listing the
+  files), and runs the check on the merged result. The user's checkout is never touched.
+- **Second opinion.** `codex_second_opinion` sends Claude's diff (uncommitted, or since a base)
+  to a read-only, high-effort review task. Claude reviewing Codex is the normal review step.
+- **PR from a task.** `codex_pr` pushes an approved task's branch (or a merged group's) and runs
+  `gh pr create`. It refuses unless the review is approved and `user_approved` is true.
+- **Estimates and approval gate.** Every task records Codex usage before/after. `codex_estimate`
+  gives median minutes, tokens and usage % from past tasks of the same effort (built-in guesses
+  until there are 3). Tasks or splits over `approval_gate` (default: xhigh effort, >45 min or
+  >10% usage) are refused unless `user_approved` is true.
+- **Crash/timeout handling.** Timeouts, a stall watchdog (`stall_minutes` with no Codex output),
+  and dead-runner detection all end as `failed` with the reason.
+- **Dashboard.** `server/dashboard.js` writes `~/.codex-bridge/dashboard.html` (tasks, usage
+  gauge, image gallery, memory) after every task and on `codex_dashboard`.
+- **Installer.** `install.ps1` also registers the marketplace and installs/updates the plugin.
+
+Tested offline by `test/features.js` with `test/fake-codex.js` standing in for the CLI.
+
 ## Roadmap
 
-Phase 2
-- Task splitting: one call fans a plan out into parallel worktree tasks and merges the branches.
-- Auto test/lint: run the project's check command after each task and send one automatic
-  follow-up on failure.
-- PR creation from a reviewed worktree branch (asks the user first).
-- Cross-review mode: Codex reviews Claude's diff, or Claude reviews Codex's, as one call.
-- Cost/time estimate before large tasks, with an approval gate above a threshold.
-
-Phase 3
-- Local HTML dashboard (tasks, usage gauge, images gallery, memory browser).
 - Desktop toast notifications when tasks finish.
-- One-step installer that also registers the marketplace and enables the plugin.
 - Live usage refresh through Codex's app-server (`account/rateLimits/read`) instead of logs.

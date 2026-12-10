@@ -11,7 +11,7 @@ const M = require('./memory');
 const TEMPLATES = require('./templates');
 const L = require('./limits');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const RUNNER = path.join(__dirname, 'runner.js');
 const MAX_WAIT = 540;
 
@@ -27,6 +27,10 @@ function preamble(t, { template, memoryText }) {
   } else lines.push('Do not commit or push unless the task explicitly says so.');
   if (t.protected_paths && t.protected_paths.length) {
     lines.push(`Never modify these protected paths (relative to the project root): ${t.protected_paths.join(', ')}`);
+  }
+  if (t.group_note) lines.push(t.group_note);
+  if (t.check_command && !t.dry_run) {
+    lines.push(`When you finish, CodexBridge runs this check command in the folder: ${t.check_command}. Run it yourself before you finish and make it pass.`);
   }
   if (t.dry_run) {
     lines.push('DRY RUN: do not change any files. Investigate, then describe exactly what you would change (files, edits, commands) and why.');
@@ -115,6 +119,8 @@ function brief(t) {
     finished_at: t.finished_at || null,
     seconds: dur,
     error: t.error || null,
+    group: t.group || null,
+    check: t.check ? { command: t.check.command, passed: t.check.passed, attempts: t.check.attempts } : t.check_command ? { command: t.check_command, passed: null } : null,
   };
 }
 
@@ -202,6 +208,19 @@ function killTree(pid) {
 const effortDesc =
   'Reasoning effort: "low" for trivial edits, "medium" (default) for normal work, "high" for hard bugs or design-heavy work, "xhigh" only when truly needed.';
 
+const CHECK_PROPS = {
+  check_command: {
+    type: 'string',
+    description:
+      'Test/lint command to run in the task folder when Codex finishes (e.g. "npm test"). On failure Codex gets one automatic fix-up turn (check_retries in config). Default: the folder\'s check_command from config.',
+  },
+  check: { type: 'boolean', description: 'false skips the check command for this task.' },
+};
+const USER_APPROVED = {
+  type: 'boolean',
+  description: 'Set true only after the user approved this task when the approval gate asked for it (large estimated cost/time or xhigh effort).',
+};
+
 const TOOLS = [
   {
     name: 'codex_assign',
@@ -235,9 +254,112 @@ const TOOLS = [
         dry_run: { type: 'boolean', description: 'Read-only: Codex plans the change and reports what it would do, changing nothing.' },
         requested_by: { type: 'string', description: 'Who is assigning (e.g. thread or project name), for the task list.' },
         wait_seconds: { type: 'number', description: `Optionally block up to this many seconds (max ${MAX_WAIT}) for the task to finish.` },
+        ...CHECK_PROPS,
+        user_approved: USER_APPROVED,
       },
       required: ['prompt', 'cwd'],
     },
+  },
+  {
+    name: 'codex_split',
+    description:
+      'Fan one plan out into 2-8 independent Codex subtasks that run in parallel, each in its own git worktree and branch from the same commit. When they finish, review each, then call codex_merge to combine the branches on one integration branch. Only split work whose parts do not depend on each other.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Absolute path inside an approved git repository with at least one commit.' },
+        title: { type: 'string', description: 'Label for the whole group.' },
+        shared_context: { type: 'string', description: 'Background every subtask needs (goal of the whole plan, conventions). Prepended to each subtask brief.' },
+        subtasks: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 8,
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              prompt: { type: 'string', description: 'Self-contained brief for this part only.' },
+              effort: { type: 'string', enum: S.EFFORTS },
+              template: { type: 'string', enum: Object.keys(TEMPLATES) },
+            },
+            required: ['title', 'prompt'],
+          },
+        },
+        effort: { type: 'string', enum: S.EFFORTS, description: effortDesc },
+        requested_by: { type: 'string' },
+        ...CHECK_PROPS,
+        user_approved: USER_APPROVED,
+      },
+      required: ['cwd', 'subtasks'],
+    },
+  },
+  {
+    name: 'codex_merge',
+    description:
+      'Merge the branches of finished worktree tasks (a codex_split group, or any task_ids) onto a new integration branch codex/merge-<id> in its own worktree. Your checkout is not touched. Conflicting branches are left out and listed. Optionally runs the check command on the merged result. Review it, then merge the integration branch yourself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: 'Group id from codex_split.' },
+        task_ids: { type: 'array', items: { type: 'string' }, description: 'Or: the worktree tasks to merge, in order.' },
+        ...CHECK_PROPS,
+      },
+    },
+  },
+  {
+    name: 'codex_second_opinion',
+    description:
+      'Ask Codex for an independent, read-only review of a diff (by default your uncommitted changes in cwd; or everything since base). Codex reports findings by severity with file:line and a failing scenario. Weigh its findings yourself: it can be wrong.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Absolute path inside an approved git repository.' },
+        base: { type: 'string', description: 'Git ref to diff against (e.g. main, HEAD~3). Default: HEAD (uncommitted changes only).' },
+        focus: { type: 'string', description: 'What to look hardest at, and what the change is meant to do.' },
+        effort: { type: 'string', enum: S.EFFORTS, description: 'Default high.' },
+        requested_by: { type: 'string' },
+        wait_seconds: { type: 'number' },
+        user_approved: USER_APPROVED,
+      },
+      required: ['cwd'],
+    },
+  },
+  {
+    name: 'codex_pr',
+    description:
+      'Push a reviewed task\'s branch (or a merged group\'s integration branch) to the git remote and open a GitHub pull request with the gh CLI. This publishes code: ask the user first, name the repo and branch, and only pass user_approved=true after they say yes. The task must be reviewed as approved.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        group: { type: 'string', description: 'A merged codex_split group: opens a PR from its integration branch.' },
+        title: { type: 'string' },
+        body: { type: 'string', description: 'PR description. Default: Codex\'s report and your review notes.' },
+        base: { type: 'string', description: 'Branch to merge into. Default: the remote\'s default branch.' },
+        remote: { type: 'string', description: 'Default origin.' },
+        draft: { type: 'boolean' },
+        user_approved: { type: 'boolean', description: 'true only after the user said yes to pushing this branch and opening the PR.' },
+      },
+    },
+  },
+  {
+    name: 'codex_estimate',
+    description:
+      'Estimate time, tokens and share of Codex usage for a task (or a split into several), from this PC\'s past tasks of the same effort, and say whether the approval gate will ask for the user\'s OK.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        effort: { type: 'string', enum: S.EFFORTS },
+        template: { type: 'string', enum: Object.keys(TEMPLATES) },
+        kind: { type: 'string', enum: ['code', 'image'] },
+        count: { type: 'number', description: 'Number of tasks (e.g. subtasks in a split). Default 1.' },
+      },
+    },
+  },
+  {
+    name: 'codex_dashboard',
+    description: 'Write the local HTML dashboard (tasks, usage gauge, image gallery, memory) and return its path. It is also refreshed after every task.',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'codex_image',
@@ -313,11 +435,10 @@ const TOOLS = [
   {
     name: 'codex_cleanup',
     description:
-      'Remove the git worktree of a finished worktree-isolated task. Keeps its branch unless delete_branch is true. Refuses if the worktree has uncommitted changes, unless force is true.',
+      'Remove the git worktree of a finished worktree-isolated task (or of a whole group). Keeps its branch unless delete_branch is true. Refuses if the worktree has uncommitted changes, unless force is true.',
     inputSchema: {
       type: 'object',
-      properties: { task_id: { type: 'string' }, delete_branch: { type: 'boolean' }, force: { type: 'boolean' } },
-      required: ['task_id'],
+      properties: { task_id: { type: 'string' }, group: { type: 'string', description: 'Clean up every task worktree of a codex_split/codex_merge group, plus its integration worktree.' }, delete_branch: { type: 'boolean' }, force: { type: 'boolean' } },
     },
   },
   {
@@ -472,7 +593,7 @@ function prepare(a, cwdIn, sandbox) {
   if (!rule) {
     throw new Error(
       `Folder not approved for Codex: ${cwd}\nApproved folders: ${cfg.allowed_folders.map((f) => f.path).join(', ') || '(none)'}\n` +
-        `Ask the user to add it to "allowed_folders" in ${S.CONFIG_FILE} (Claude cannot do this through the tools).`
+        `Ask the user to approve it themselves by running, in PowerShell from the CodexBridge folder: .\\folders.ps1 add "${cwd}" (or edit "allowed_folders" in ${S.CONFIG_FILE}). Do not run that command yourself.`
     );
   }
   if (sandbox === 'danger-full-access' && !rule.allow_full_access) {
@@ -552,6 +673,133 @@ function protectedViolations(t) {
   return files.filter((f) => res.some((r) => r.test(f)));
 }
 
+// ---------- check command, estimates, approval gate ----------
+
+function checkFor(a, p) {
+  if (a.check === false) return {};
+  const cmd = a.check_command || (p.rule && p.rule.check_command) || p.cfg.check_command || null;
+  if (!cmd) return {};
+  return { check_command: String(cmd), check_retries: Math.max(0, Math.min(3, Number(p.cfg.check_retries ?? 1))) };
+}
+
+// Rough built-in guesses used until this PC has a few finished tasks of the same effort.
+const GUESS = {
+  low: { seconds: 180, tokens: 80000, usage_percent: 0.3 },
+  medium: { seconds: 480, tokens: 250000, usage_percent: 1 },
+  high: { seconds: 900, tokens: 500000, usage_percent: 2 },
+  xhigh: { seconds: 1800, tokens: 1000000, usage_percent: 4 },
+};
+
+function median(xs) {
+  if (!xs.length) return null;
+  const s = [...xs].sort((x, y) => x - y);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+function estimate({ effort, template, kind }) {
+  effort = checkEffort(effort);
+  kind = kind || 'code';
+  const done = S.listTasks().filter(
+    (t) => t.status === 'succeeded' && t.started_at && t.finished_at && t.effort === effort && (t.kind || 'code') === kind
+  );
+  let pool = done;
+  const sameTpl = template ? done.filter((t) => t.template === template) : [];
+  if (sameTpl.length >= 3) pool = sameTpl;
+  const secs = pool.map((t) => (Date.parse(t.finished_at) - Date.parse(t.started_at)) / 1000).filter((x) => x > 0);
+  const toks = pool.map((t) => (t.usage ? (t.usage.input_tokens || 0) + (t.usage.output_tokens || 0) : 0)).filter((x) => x > 0);
+  const pct = pool
+    .filter((t) => typeof t.usage_percent_before === 'number' && typeof t.usage_percent_after === 'number')
+    .map((t) => Math.max(0, t.usage_percent_before - t.usage_percent_after));
+  const g = GUESS[effort];
+  const enough = secs.length >= 3;
+  return {
+    effort,
+    template: template || null,
+    kind,
+    minutes: Math.round(((enough ? median(secs) : g.seconds) / 60) * 10) / 10,
+    tokens: Math.round(toks.length >= 3 ? median(toks) : g.tokens),
+    usage_percent: Math.round((pct.length >= 3 ? median(pct) : g.usage_percent) * 10) / 10,
+    basis: enough ? `median of ${pool.length} past ${effort} tasks on this PC` : `built-in guess (fewer than 3 past ${effort} tasks)`,
+  };
+}
+
+function gateSettings(cfg) {
+  return { enabled: true, efforts: ['xhigh'], max_minutes: 45, max_usage_percent: 10, ...(cfg.approval_gate || {}) };
+}
+
+// Totals a list of estimates (tasks run max_parallel at a time) and lists why the user must OK it.
+function gateCheck(cfg, ests) {
+  const g = gateSettings(cfg);
+  const par = Math.min(S.maxParallel(), ests.length) || 1;
+  const total = {
+    tasks: ests.length,
+    minutes: Math.round((ests.reduce((s, e) => s + e.minutes, 0) / par) * 10) / 10,
+    tokens: ests.reduce((s, e) => s + e.tokens, 0),
+    usage_percent: Math.round(ests.reduce((s, e) => s + e.usage_percent, 0) * 10) / 10,
+  };
+  const reasons = [];
+  if (g.enabled !== false) {
+    const hot = [...new Set(ests.map((e) => e.effort).filter((e) => (g.efforts || []).includes(e)))];
+    if (hot.length) reasons.push(`effort ${hot.join(', ')} needs approval`);
+    if (total.minutes > g.max_minutes) reasons.push(`about ${total.minutes} min is over ${g.max_minutes} min`);
+    if (total.usage_percent > g.max_usage_percent) reasons.push(`about ${total.usage_percent}% of Codex usage is over ${g.max_usage_percent}%`);
+  }
+  return { total, reasons, gate: g };
+}
+
+function approvalGate(cfg, ests, a) {
+  const { total, reasons } = gateCheck(cfg, ests);
+  if (reasons.length && a.user_approved !== true) {
+    throw new Error(
+      `This needs the user's OK first (${reasons.join('; ')}). Estimate: ${total.tasks} task(s), ~${total.minutes} min, ~${total.tokens} tokens, ~${total.usage_percent}% of Codex usage. ` +
+        'Ask the user, and call again with user_approved: true only after they say yes.'
+    );
+  }
+  return total;
+}
+
+// ---------- groups (codex_split / codex_merge) ----------
+
+const GROUPS = path.join(S.HOME, 'groups');
+
+function groupFile(id) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(id))) throw new Error(`Bad group id: ${id}`);
+  return path.join(GROUPS, `${id}.json`);
+}
+
+function readGroup(id) {
+  const f = groupFile(id);
+  if (!fs.existsSync(f)) throw new Error(`No group ${id}.`);
+  return JSON.parse(fs.readFileSync(f, 'utf8'));
+}
+
+function writeGroup(g) {
+  fs.mkdirSync(GROUPS, { recursive: true });
+  fs.writeFileSync(groupFile(g.id), JSON.stringify(g, null, 2));
+  return g;
+}
+
+function gitRun(cwd, args, opts = {}) {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: opts.timeout || 60000,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(opts.env || {}) },
+  }).trim();
+}
+
+function runShell(cmd, cwd, minutes) {
+  try {
+    const out = execFileSync(cmd, { cwd, shell: true, encoding: 'utf8', windowsHide: true, timeout: minutes * 60000, maxBuffer: 20 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    return { command: cmd, passed: true, exit_code: 0, output_tail: out.trimEnd().split('\n').slice(-40).join('\n') };
+  } catch (e) {
+    const out = `${e.stdout || ''}${e.stderr || ''}` || e.message;
+    return { command: cmd, passed: false, exit_code: typeof e.status === 'number' ? e.status : -1, output_tail: String(out).trimEnd().split('\n').slice(-60).join('\n') };
+  }
+}
+
 const handlers = {
   async codex_assign(a) {
     if (!a.prompt || !String(a.prompt).trim()) throw new Error('prompt is required.');
@@ -562,7 +810,9 @@ const handlers = {
       effort: checkEffort(a.effort || tplEffort(a.template, p.cfg) || p.cfg.default_effort),
       template: a.template || null,
       dry_run: !!a.dry_run,
+      ...checkFor(a, p),
     });
+    if (!a.dry_run) approvalGate(p.cfg, [estimate({ effort: task.effort, template: task.template })], a);
     const isolation = a.isolation || 'none';
     if (!['none', 'worktree'].includes(isolation)) throw new Error('isolation must be "none" or "worktree".');
     if (isolation === 'worktree' && !a.dry_run) Object.assign(task, makeWorktree(task, p.cwd));
@@ -621,7 +871,7 @@ const handlers = {
     if (!S.FINAL.includes(parent.status)) throw new Error(`Task ${parent.id} is still ${parent.status}; wait for it first.`);
     if (!parent.session_id) throw new Error(`Task ${parent.id} has no Codex session to continue (it may have failed to start).`);
     const gate = usageGate(S.loadConfig());
-    const inherit = ['cwd', 'model', 'sandbox', 'requested_by', 'memory_project', 'network', 'branch', 'worktree', 'base_commit', 'repo', 'protected_paths', 'kind', 'image'];
+    const inherit = ['cwd', 'model', 'sandbox', 'requested_by', 'memory_project', 'network', 'branch', 'worktree', 'base_commit', 'repo', 'protected_paths', 'kind', 'image', 'check_command', 'check_retries', 'group'];
     const task = {
       id: S.newId(),
       title: `Follow-up: ${String(a.prompt).trim().split('\n')[0].slice(0, 70)}`,
@@ -682,6 +932,9 @@ const handlers = {
     }
     const bad = protectedViolations(t);
     if (bad.length) out.PROTECTED_PATHS_CHANGED = bad;
+    if (t.check) out.check = t.check;
+    if (t.check_failed) out.CHECK_FAILED = `The check command still fails after ${t.check.attempts} run(s); see check.output_tail and ${path.join(dir, 'check.log')}.`;
+    if (fs.existsSync(path.join(dir, 'result.attempt1.md'))) out.first_attempt_report = readIf(path.join(dir, 'result.attempt1.md'), 8000);
     if (a.include_log) out.stderr_tail = tail(path.join(dir, 'stderr.log'), 60);
     return out;
   },
@@ -828,6 +1081,31 @@ const handlers = {
   },
 
   async codex_cleanup(a) {
+    if (a.group) {
+      const g = readGroup(a.group);
+      const out = { tasks: [] };
+      for (const id of g.tasks) {
+        const t = mustTask(id);
+        if (!t.worktree || t.worktree_removed) continue;
+        try {
+          out.tasks.push({ id, ...(await handlers.codex_cleanup({ task_id: id, delete_branch: a.delete_branch, force: a.force })) });
+        } catch (e) {
+          out.tasks.push({ id, error: e.message });
+        }
+      }
+      if (g.merge && fs.existsSync(g.merge.worktree)) {
+        gitRun(g.repo, ['worktree', 'remove', ...(a.force ? ['--force'] : []), g.merge.worktree]);
+        out.merge_worktree = `removed ${g.merge.worktree}`;
+      }
+      if (g.merge && a.delete_branch) {
+        try {
+          gitRun(g.repo, ['branch', '-D', g.merge.branch]);
+          out.merge_branch = `deleted ${g.merge.branch}`;
+        } catch {}
+        writeGroup({ ...g, merge: null, previous_merge: g.merge });
+      }
+      return out;
+    }
     const t = mustTask(a.task_id);
     if (!t.worktree) throw new Error('This task did not use a worktree.');
     if (!S.FINAL.includes(t.status)) throw new Error(`Task is still ${t.status}.`);
@@ -843,6 +1121,267 @@ const handlers = {
     }
     S.updateTask(t.id, { worktree_removed: true });
     return { removed: t.worktree, branch };
+  },
+
+  async codex_split(a) {
+    const subs = Array.isArray(a.subtasks) ? a.subtasks : [];
+    if (subs.length < 2 || subs.length > 8) throw new Error('subtasks must list 2 to 8 parts.');
+    for (const st of subs) {
+      if (!st || !String(st.prompt || '').trim() || !String(st.title || '').trim()) throw new Error('Each subtask needs a title and a prompt.');
+      if (st.template && !TEMPLATES[st.template]) throw new Error(`Unknown template ${st.template}.`);
+    }
+    const p = prepare(a, a.cwd, 'workspace-write');
+    const plans = subs.map((st) => ({ ...st, effort: checkEffort(st.effort || a.effort || tplEffort(st.template, p.cfg) || p.cfg.default_effort) }));
+    const total = approvalGate(p.cfg, plans.map((st) => estimate({ effort: st.effort, template: st.template })), a);
+    const gid = `g${S.newId().slice(1)}`;
+    const titles = plans.map((st, i) => `${i + 1}. ${st.title}`).join('\n');
+    const memoryText = memoryFor(a, p);
+    const ids = [];
+    let base = null;
+    let repo = null;
+    for (const [i, st] of plans.entries()) {
+      const task = baseTask({ ...a, title: st.title, prompt: st.prompt }, p, {
+        effort: st.effort,
+        template: st.template || null,
+        group: gid,
+        group_note:
+          `This is part ${i + 1} of ${plans.length} of one plan, split so the parts run in parallel on separate branches that are merged afterwards. ` +
+          `The parts are:\n${titles}\nDo only your part (${i + 1}). Avoid editing files another part obviously owns, so the branches merge cleanly.`,
+        ...checkFor(a, p),
+      });
+      Object.assign(task, makeWorktree(task, p.cwd));
+      // Every part starts from the same commit as the first, even if HEAD moves meanwhile.
+      if (!base) ({ base_commit: base, repo } = task);
+      else if (task.base_commit !== base) {
+        gitRun(task.worktree, ['reset', '-q', '--hard', base]);
+        task.base_commit = base;
+      }
+      if (p.cfg.review_required !== false) task.review = 'pending';
+      const shared = a.shared_context ? `--- SHARED CONTEXT ---\n${a.shared_context}\n\n` : '';
+      launch(task, preamble(task, { template: task.template, memoryText }) + shared + st.prompt);
+      ids.push(task.id);
+    }
+    writeGroup({ id: gid, title: a.title || `Split: ${plans[0].title}`, cwd: p.cwd, repo, base_commit: base, tasks: ids, created_at: S.now(), requested_by: a.requested_by || null });
+    const out = {
+      group: gid,
+      estimate: total,
+      tasks: ids.map((id) => brief(mustTask(id))),
+      note: 'Running in parallel (up to max_parallel at once). Wait for each with codex_wait, review each with codex_result/codex_review, then call codex_merge with this group.',
+    };
+    if (p.gate) out.usage_warning = p.gate;
+    return out;
+  },
+
+  async codex_merge(a) {
+    let ids = a.task_ids;
+    let g = null;
+    if (a.group) {
+      g = readGroup(a.group);
+      ids = g.tasks;
+    }
+    if (!Array.isArray(ids) || !ids.length) throw new Error('Give group or task_ids.');
+    const tasks = ids.map(mustTask);
+    const busy = tasks.filter((t) => !S.FINAL.includes(t.status));
+    if (busy.length) throw new Error(`Still running: ${busy.map((t) => t.id).join(', ')}. Wait for them first.`);
+    const notWt = tasks.filter((t) => !t.branch);
+    if (notWt.length) throw new Error(`Not worktree tasks (no branch): ${notWt.map((t) => t.id).join(', ')}.`);
+    const repo = tasks[0].repo;
+    if (tasks.some((t) => path.resolve(t.repo).toLowerCase() !== path.resolve(repo).toLowerCase())) throw new Error('All tasks must be in the same repository.');
+    const mid = g ? g.id : `m${S.newId().slice(1)}`;
+    const branch = `codex/merge-${mid}`;
+    try {
+      gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+      throw new Error(`Branch ${branch} already exists. Review it, or remove it (codex_cleanup with group and delete_branch) before merging again.`);
+    } catch (e) {
+      if (/already exists/.test(e.message)) throw e;
+    }
+    const bases = [...new Set(tasks.map((t) => t.base_commit))];
+    const base = bases.length === 1 ? bases[0] : gitRun(repo, ['rev-parse', 'HEAD']);
+    const wt = path.join(S.HOME, 'worktrees', `${path.basename(repo)}-merge-${mid}`);
+    fs.mkdirSync(path.dirname(wt), { recursive: true });
+    gitRun(repo, ['worktree', 'add', '-b', branch, wt, base]);
+    const ident = ['-c', 'user.name=CodexBridge', '-c', 'user.email=codex-bridge@localhost'];
+    const merged = [];
+    const conflicts = [];
+    const skipped = [];
+    for (const t of tasks) {
+      if (t.status !== 'succeeded') {
+        skipped.push({ id: t.id, reason: `status ${t.status}` });
+        continue;
+      }
+      if (t.review === 'rejected') {
+        skipped.push({ id: t.id, reason: 'review rejected' });
+        continue;
+      }
+      if (!t.commit) {
+        skipped.push({ id: t.id, reason: 'no changes committed' });
+        continue;
+      }
+      try {
+        gitRun(wt, [...ident, 'merge', '--no-ff', '-m', `Merge ${t.branch}: ${t.title}`, t.branch]);
+        merged.push({ id: t.id, branch: t.branch, review: t.review || null });
+      } catch {
+        let files = [];
+        try {
+          files = gitRun(wt, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean);
+        } catch {}
+        try {
+          gitRun(wt, ['merge', '--abort']);
+        } catch {}
+        conflicts.push({ id: t.id, branch: t.branch, files });
+      }
+    }
+    const cfg = S.loadConfig();
+    const rule = S.folderRule(tasks[0].memory_project || repo) || {};
+    let check = null;
+    const cmd = a.check === false ? null : a.check_command || tasks[0].check_command || rule.check_command || cfg.check_command;
+    if (cmd && merged.length) check = runShell(cmd, wt, Number(cfg.check_timeout_minutes || 10));
+    const pending = merged.filter((m) => m.review !== 'approved').map((m) => m.id);
+    const result = { branch, worktree: wt, base_commit: base, merged, conflicts, skipped, check, merged_at: S.now() };
+    if (g) writeGroup({ ...g, merge: result });
+    else writeGroup({ id: mid, title: `Merge of ${ids.length} tasks`, repo, base_commit: base, tasks: ids, created_at: S.now(), merge: result });
+    return {
+      ...result,
+      group: mid,
+      diff_stat: gitRun(wt, ['diff', '--stat', base]) || '(no changes)',
+      unreviewed_tasks: pending.length ? pending : undefined,
+      next:
+        `Review the combined change (git -C "${wt}" diff ${base.slice(0, 10)}), run the tests, then merge ${branch} into your branch yourself. ` +
+        (conflicts.length ? 'Conflicting branches were left out: resolve them by hand, or give Codex a follow-up on top of the integration branch. ' : '') +
+        'codex_cleanup with this group removes the worktrees afterwards.',
+    };
+  },
+
+  async codex_second_opinion(a) {
+    const cwd = checkCwd(a.cwd);
+    let diff;
+    let untracked = '';
+    const base = a.base || 'HEAD';
+    try {
+      diff = gitRun(cwd, ['diff', base], { timeout: 30000 });
+      if (base === 'HEAD') untracked = gitRun(cwd, ['ls-files', '--others', '--exclude-standard']);
+    } catch (e) {
+      throw new Error(`Could not get a git diff against ${base} in ${cwd}: ${e.message.split('\n')[0]}`);
+    }
+    if (!diff.trim() && !untracked.trim()) throw new Error(`No changes against ${base} to review.`);
+    const MAX = 150000;
+    const cut = diff.length > MAX;
+    const prompt = [
+      'Claude (another AI coding agent) made the changes below and wants an independent second opinion before calling the work done.',
+      'Review them as a skeptical senior engineer. Read the surrounding code in this folder where you need context. Do not edit any files.',
+      a.focus ? `What the change is for, and what to look at hardest: ${a.focus}` : '',
+      '',
+      'Report:',
+      '- Findings ranked most severe first. For each: file:line, what is wrong, a concrete input or sequence that triggers it, and the fix you suggest.',
+      '- Mark each finding as bug, risk, or nit. Leave out style preferences.',
+      '- If you find nothing serious, say so plainly instead of inventing issues.',
+      '',
+      `--- DIFF (git diff ${base}) ---`,
+      cut ? `${diff.slice(0, MAX)}\n...[diff truncated: run \`git diff ${base}\` yourself to see the rest]` : diff,
+      untracked ? `\n--- NEW UNTRACKED FILES (read them) ---\n${untracked}` : '',
+    ]
+      .filter((l) => l !== '')
+      .join('\n');
+    return handlers.codex_assign({
+      prompt,
+      cwd,
+      template: 'review',
+      sandbox: 'read-only',
+      effort: a.effort || 'high',
+      title: `Second opinion: ${a.focus ? String(a.focus).slice(0, 60) : `changes vs ${base}`}`,
+      requested_by: a.requested_by,
+      wait_seconds: a.wait_seconds,
+      user_approved: a.user_approved,
+      check: false,
+    });
+  },
+
+  async codex_pr(a) {
+    let branch;
+    let repo;
+    let defaultTitle;
+    let defaultBody;
+    if (a.group) {
+      const g = readGroup(a.group);
+      if (!g.merge) throw new Error('This group has not been merged yet; call codex_merge first.');
+      const unapproved = g.merge.merged.filter((m) => mustTask(m.id).review !== 'approved').map((m) => m.id);
+      if (unapproved.length) throw new Error(`Review and approve these tasks first (codex_review): ${unapproved.join(', ')}`);
+      ({ branch } = g.merge);
+      repo = g.repo;
+      defaultTitle = g.title;
+      defaultBody = `Combined work of ${g.merge.merged.length} Codex tasks, each reviewed by Claude:\n\n` + g.merge.merged.map((m) => `- ${mustTask(m.id).title} (${m.id})`).join('\n');
+    } else if (a.task_id) {
+      const t = mustTask(a.task_id);
+      if (!t.branch) throw new Error('This task did not run on its own branch (isolation "worktree"), so there is nothing separate to open a PR from.');
+      if (t.review !== 'approved') throw new Error(`Review the task and record it as approved (codex_review) before opening a PR. Current review: ${t.review || 'none'}.`);
+      if (!t.commit) throw new Error('The task committed no changes.');
+      branch = t.branch;
+      repo = t.repo;
+      defaultTitle = t.title;
+      const report = readIf(path.join(S.taskDir(t.id), 'result.md'), 3000) || '';
+      defaultBody = `${report}\n\n---\nReviewed by Claude: ${t.review_tested || ''}${t.review_notes ? `\n${t.review_notes}` : ''}\nCodexBridge task ${t.id}`;
+    } else throw new Error('Give task_id or group.');
+    const remote = a.remote || 'origin';
+    let url;
+    try {
+      url = gitRun(repo, ['remote', 'get-url', remote]);
+    } catch {
+      throw new Error(`The repository ${repo} has no remote "${remote}". Add one first (that is the user's call).`);
+    }
+    if (a.user_approved !== true) {
+      throw new Error(
+        `Opening a PR publishes code. Ask the user first: "Push branch ${branch} from ${repo} to ${url} and open a pull request?" ` +
+          'Call again with user_approved: true only after they say yes.'
+      );
+    }
+    try {
+      execFileSync('gh', ['--version'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      throw new Error('The GitHub CLI (gh) is not on PATH. Install it and run "gh auth login", or open the PR by hand.');
+    }
+    let base = a.base;
+    if (!base) {
+      try {
+        base = gitRun(repo, ['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`]).replace(`${remote}/`, '');
+      } catch {
+        base = 'main';
+      }
+    }
+    gitRun(repo, ['push', '-u', remote, branch], { timeout: 180000 });
+    const args = ['pr', 'create', '--head', branch, '--base', base, '--title', a.title || defaultTitle, '--body', a.body || defaultBody];
+    if (a.draft) args.push('--draft');
+    let pr;
+    try {
+      pr = execFileSync('gh', args, { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GH_PROMPT_DISABLED: '1' } }).trim();
+    } catch (e) {
+      throw new Error(`Branch ${branch} was pushed, but gh could not open the PR: ${String(e.stderr || e.message).split('\n')[0]}`);
+    }
+    if (a.task_id) S.updateTask(a.task_id, { pr_url: pr });
+    if (a.group) writeGroup({ ...readGroup(a.group), pr_url: pr });
+    return { pushed: `${branch} -> ${remote} (${url})`, base, pr_url: pr };
+  },
+
+  async codex_estimate(a) {
+    const n = Math.min(Math.max(parseInt(a.count || 1, 10) || 1, 1), 8);
+    const cfg = S.loadConfig();
+    const effort = a.effort || tplEffort(a.template, cfg) || cfg.default_effort || 'medium';
+    const one = estimate({ effort, template: a.template, kind: a.kind });
+    const { total, reasons, gate } = gateCheck(cfg, Array(n).fill(one));
+    const u = L.read();
+    return {
+      per_task: one,
+      total,
+      needs_user_approval: reasons.length > 0,
+      reasons,
+      gate: { efforts: gate.efforts, max_minutes: gate.max_minutes, max_usage_percent: gate.max_usage_percent, enabled: gate.enabled !== false },
+      codex_usage_now: u.known ? `${u.remaining_percent}% remaining, resets ${u.resets_at}` : 'unknown',
+    };
+  },
+
+  async codex_dashboard() {
+    const D = require('./dashboard');
+    const file = D.write();
+    return { file, url: `file:///${file.replace(/\\/g, '/').replace(/^\/+/, '')}`, note: 'Open it in a browser; it reloads every 30 s and is rewritten after every task.' };
   },
 
   async memory_read(a) {
@@ -865,6 +1404,9 @@ const handlers = {
 };
 
 function hint(t) {
+  if (t.status === 'succeeded' && t.check_failed) {
+    return 'Finished, but the check command still fails. Call codex_result (see CHECK_FAILED), then fix it yourself or send codex_followup.';
+  }
   if (t.status === 'succeeded') {
     return 'Done. Call codex_result, check the diff and run the tests yourself, then record the outcome with codex_review.';
   }

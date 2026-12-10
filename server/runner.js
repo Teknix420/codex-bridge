@@ -163,6 +163,134 @@ function buildArgs(t) {
   return args;
 }
 
+// Runs one `codex exec` (or `exec resume`) turn. Resolves with { code, timedOut, stalled }.
+function runCodex(t, promptText, label) {
+  const codex = S.resolveCodex();
+  const args = [...codex.pre, ...buildArgs(t)];
+  log(`spawn${label ? ` (${label})` : ''} ${codex.cmd} ${args.join(' ')}`);
+  const out = fs.openSync(path.join(dir, 'events.jsonl'), 'a');
+  const err = fs.openSync(path.join(dir, 'stderr.log'), 'a');
+  const child = spawn(codex.cmd, args, {
+    cwd: t.cwd,
+    stdio: ['pipe', 'pipe', err],
+    windowsHide: true,
+    shell: !!codex.shell,
+  });
+  S.updateTask(id, { codex_pid: child.pid });
+  child.stdin.on('error', () => {});
+  child.stdin.end(promptText);
+
+  let lastOutput = Date.now();
+  let buf = '';
+  child.stdout.on('data', (chunk) => {
+    lastOutput = Date.now();
+    fs.writeSync(out, chunk);
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      try {
+        const ev = JSON.parse(line);
+        if (ev.type === 'thread.started' && ev.thread_id) S.updateTask(id, { session_id: ev.thread_id });
+        if (ev.type === 'turn.completed' && ev.usage) {
+          // Add up usage across the first run and any automatic retry.
+          const prev = S.readTask(id).usage_runs || [];
+          const runs = [...prev, ev.usage];
+          const total = {};
+          for (const u of runs) for (const [k, v] of Object.entries(u)) if (typeof v === 'number') total[k] = (total[k] || 0) + v;
+          S.updateTask(id, { usage: total, usage_runs: runs });
+        }
+        if (ev.type === 'turn.failed' || ev.type === 'error') {
+          S.updateTask(id, { error: (ev.error && ev.error.message) || ev.message || 'Codex reported an error' });
+        }
+      } catch {}
+    }
+  });
+
+  const cfg = S.loadConfig();
+  const limitMin = Number(cfg.task_timeout_minutes || 60);
+  const stallMin = Number(cfg.stall_minutes || 20);
+  let timedOut = false;
+  let stalled = false;
+  const kill = () => {
+    try {
+      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else child.kill('SIGTERM');
+    } catch {}
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    log(`timeout after ${limitMin} min; killing Codex`);
+    kill();
+  }, limitMin * 60000);
+  // A Codex process that prints nothing for stall_minutes is treated as hung.
+  const watch = setInterval(() => {
+    if (stallMin > 0 && Date.now() - lastOutput > stallMin * 60000) {
+      stalled = true;
+      log(`no output for ${stallMin} min; killing Codex`);
+      clearInterval(watch);
+      kill();
+    }
+    if (fs.existsSync(cancelFlag)) kill();
+  }, 5000);
+
+  return new Promise((res) => {
+    child.on('error', (e) => {
+      log(`spawn error: ${e.message}`);
+      S.updateTask(id, { error: `Could not start Codex: ${e.message}` });
+    });
+    child.on('close', (c) => {
+      clearTimeout(timer);
+      clearInterval(watch);
+      try { fs.closeSync(out); fs.closeSync(err); } catch {}
+      if (timedOut) S.updateTask(id, { error: `Timed out after ${limitMin} minutes (task_timeout_minutes).` });
+      else if (stalled) S.updateTask(id, { error: `Codex printed nothing for ${stallMin} minutes and was stopped (stall_minutes).` });
+      res({ code: c === null ? -1 : c, timedOut, stalled });
+    });
+  });
+}
+
+// Runs the project's check command (tests/lint) in the task folder. Never throws.
+function runCheck(t) {
+  const cmd = t.check_command;
+  const minutes = Number(S.loadConfig().check_timeout_minutes || 10);
+  const started = Date.now();
+  let output = '';
+  let passed = false;
+  let exitCode = null;
+  try {
+    output = execFileSync(cmd, {
+      cwd: t.cwd,
+      shell: true,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: minutes * 60000,
+      maxBuffer: 20 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    passed = true;
+    exitCode = 0;
+  } catch (e) {
+    exitCode = typeof e.status === 'number' ? e.status : -1;
+    output = `${e.stdout || ''}${e.stderr || ''}` || e.message;
+    if (e.signal || e.code === 'ETIMEDOUT') output += `\n[check stopped after ${minutes} minutes]`;
+  }
+  const tailText = String(output).trimEnd().split('\n').slice(-80).join('\n').slice(-8000);
+  fs.appendFileSync(path.join(dir, 'check.log'), `[${S.now()}] $ ${cmd}\n${output}\n[exit ${exitCode}]\n\n`);
+  log(`check "${cmd}" exit=${exitCode}`);
+  return { command: cmd, passed, exit_code: exitCode, seconds: Math.round((Date.now() - started) / 1000), output_tail: tailText };
+}
+
+function usagePercent() {
+  try {
+    const u = require('./limits').read();
+    return u.known ? u.remaining_percent : null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   S.updateTask(id, { runner_pid: process.pid });
   log(`runner started pid=${process.pid}`);
@@ -180,70 +308,46 @@ async function main() {
     await new Promise((res) => setTimeout(res, 3000));
   }
 
-  const t = S.readTask(id);
-  const codex = S.resolveCodex();
-  const args = [...codex.pre, ...buildArgs(t)];
-  log(`spawn ${codex.cmd} ${args.join(' ')}`);
-
+  let t = S.readTask(id);
   if (!t.worktree && t.sandbox !== 'read-only') S.updateTask(id, snapshot(t));
+  S.updateTask(id, { usage_percent_before: usagePercent() });
 
-  const out = fs.openSync(path.join(dir, 'events.jsonl'), 'a');
-  const err = fs.openSync(path.join(dir, 'stderr.log'), 'a');
-  const child = spawn(codex.cmd, args, {
-    cwd: t.cwd,
-    stdio: ['pipe', 'pipe', err],
-    windowsHide: true,
-    shell: !!codex.shell,
-  });
-  S.updateTask(id, { codex_pid: child.pid });
+  let run = await runCodex(t, fs.readFileSync(path.join(dir, 'prompt.md')));
+  const resultFile = path.join(dir, 'result.md');
+  let hasResult = fs.existsSync(resultFile);
+  let cancelled = fs.existsSync(cancelFlag);
+  let status = cancelled ? 'cancelled' : run.code === 0 && hasResult ? 'succeeded' : 'failed';
+  const patch = {};
 
-  child.stdin.end(fs.readFileSync(path.join(dir, 'prompt.md')));
-
-  let buf = '';
-  child.stdout.on('data', (chunk) => {
-    fs.writeSync(out, chunk);
-    buf += chunk.toString('utf8');
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      try {
-        const ev = JSON.parse(line);
-        if (ev.type === 'thread.started' && ev.thread_id) S.updateTask(id, { session_id: ev.thread_id });
-        if (ev.type === 'turn.completed' && ev.usage) S.updateTask(id, { usage: ev.usage });
-        if (ev.type === 'turn.failed' || ev.type === 'error') {
-          S.updateTask(id, { error: (ev.error && ev.error.message) || ev.message || 'Codex reported an error' });
-        }
-      } catch {}
+  // Auto test/lint: run the check; on failure send Codex one automatic fix-up turn, then re-check.
+  t = S.readTask(id);
+  if (status === 'succeeded' && t.check_command && !t.dry_run && t.kind !== 'image') {
+    const attempts = [runCheck(t)];
+    const retries = Math.max(0, Math.min(3, Number(t.check_retries ?? 1)));
+    for (let i = 0; i < retries && !attempts[attempts.length - 1].passed && t.session_id; i++) {
+      fs.copyFileSync(resultFile, path.join(dir, `result.attempt${i + 1}.md`));
+      fs.rmSync(resultFile, { force: true });
+      const last = attempts[attempts.length - 1];
+      const fix =
+        `CodexBridge ran the project's check command after your work and it failed.\n\n` +
+        `Command: ${last.command}\nExit code: ${last.exit_code}\nLast lines of output:\n\`\`\`\n${last.output_tail}\n\`\`\`\n\n` +
+        'Fix the cause (do not weaken or skip the checks), run the command yourself to confirm it passes, then end with the same short report as before.';
+      run = await runCodex({ ...t, resume_session: t.session_id, attach_images: [] }, fix, `check retry ${i + 1}`);
+      cancelled = fs.existsSync(cancelFlag);
+      hasResult = fs.existsSync(resultFile);
+      if (cancelled || run.code !== 0 || !hasResult) {
+        status = cancelled ? 'cancelled' : 'failed';
+        break;
+      }
+      attempts.push(runCheck(S.readTask(id)));
     }
-  });
+    const final = attempts[attempts.length - 1];
+    patch.check = { command: final.command, passed: final.passed, attempts: attempts.length, exit_code: final.exit_code, output_tail: final.output_tail };
+    if (!final.passed && status === 'succeeded') patch.check_failed = true;
+  }
 
-  const limitMin = Number(S.loadConfig().task_timeout_minutes || 60);
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    log(`timeout after ${limitMin} min; killing Codex`);
-    try {
-      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      else child.kill('SIGTERM');
-    } catch {}
-  }, limitMin * 60000);
-
-  const code = await new Promise((res) => {
-    child.on('error', (e) => {
-      log(`spawn error: ${e.message}`);
-      S.updateTask(id, { error: `Could not start Codex: ${e.message}` });
-      res(-1);
-    });
-    child.on('close', (c) => res(c));
-  });
-  clearTimeout(timer);
-  if (timedOut) S.updateTask(id, { error: `Timed out after ${limitMin} minutes (task_timeout_minutes).` });
-
-  const cancelled = fs.existsSync(cancelFlag);
-  const hasResult = fs.existsSync(path.join(dir, 'result.md'));
-  let status = cancelled ? 'cancelled' : code === 0 && hasResult ? 'succeeded' : 'failed';
-  const patch = { status, exit_code: code, finished_at: S.now() };
+  const code = run.code;
+  Object.assign(patch, { status, exit_code: code, finished_at: S.now(), usage_percent_after: usagePercent() });
 
   if (status === 'succeeded') {
     const fresh = S.readTask(id);
@@ -262,13 +366,16 @@ async function main() {
   if (status === 'failed' && !S.readTask(id).error) patch.error = `Codex exited with code ${code}; see stderr.log`;
   const done = S.updateTask(id, patch);
   log(`finished status=${status} code=${code}`);
-  const report = hasResult ? fs.readFileSync(path.join(dir, 'result.md'), 'utf8') : '';
+  const report = fs.existsSync(resultFile) ? fs.readFileSync(resultFile, 'utf8') : '';
   require('./memory').saveTaskOutcome(done, report);
   // Notification feed read by the plugin's prompt hook (and anything else that wants it).
   fs.appendFileSync(
     path.join(S.HOME, 'notifications.jsonl'),
-    JSON.stringify({ at: S.now(), id, status, title: done.title, cwd: done.cwd, memory_project: done.memory_project, requested_by: done.requested_by || null }) + '\n'
+    JSON.stringify({ at: S.now(), id, status, title: done.title, cwd: done.cwd, memory_project: done.memory_project, requested_by: done.requested_by || null, check_failed: !!done.check_failed }) + '\n'
   );
+  try {
+    require('./dashboard').write();
+  } catch {}
 }
 
 main().catch((e) => {

@@ -1,7 +1,9 @@
-# CodexBridge setup: creates your config (if missing) and runs the self-test.
-# It does not change Codex's settings. Registering the plugin with Claude Code is the
-# two commands printed at the end, which you run yourself.
-param([string]$Folder = "F:\Projects")
+# CodexBridge setup, in one step: creates your config (if missing), runs the self-test, and
+# registers + installs the plugin in Claude Code. It does not change Codex's settings.
+#   .\install.ps1                 first install (approved folder defaults to F:\Projects)
+#   .\install.ps1 -Update         pick up a new version after pulling/editing this folder
+#   .\install.ps1 -SkipRegister   only config + self-test
+param([string]$Folder = "F:\Projects", [switch]$Update, [switch]$SkipRegister)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -37,6 +39,26 @@ $req = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"codex_se
 $out = $req | node (Join-Path $root "server\server.js")
 ($out | ConvertFrom-Json).result.content[0].text
 
-Write-Host "`nTo add the plugin to Claude Code, run these in Claude Code (or 'claude' in a terminal):"
-Write-Host "  /plugin marketplace add $root"
-Write-Host "  /plugin install codex-bridge@codex-bridge-local"
+if ($SkipRegister) { return }
+if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
+  Write-Host "`nThe claude CLI is not on PATH. In Claude Code, run:"
+  Write-Host "  /plugin marketplace add $root"
+  Write-Host "  /plugin install codex-bridge@codex-bridge-local"
+  return
+}
+$known = (claude plugin marketplace list 2>$null | Out-String) -match "codex-bridge-local"
+if (-not $known) {
+  Write-Host "`nRegistering the local marketplace..."
+  claude plugin marketplace add $root
+} else {
+  claude plugin marketplace update codex-bridge-local
+}
+$installed = (claude plugin list 2>$null | Out-String) -match "codex-bridge@codex-bridge-local"
+if ($installed) {
+  Write-Host "Updating the plugin..."
+  claude plugin update codex-bridge@codex-bridge-local
+} else {
+  Write-Host "Installing the plugin..."
+  claude plugin install codex-bridge@codex-bridge-local
+}
+Write-Host "`nDone. Restart open Claude Code sessions (or run /reload-plugins) to load the new version."

@@ -1,10 +1,16 @@
 {
   "allowed_folders": [
-    { "path": "F:\Projects", "network": false, "allow_full_access": false },
-    { "path": "F:\Projects\MyGame", "network": true, "asset_preset": "unreal", "protected_paths": ["Config/**", "*.uproject"] }
+    { "path": "F:\\Projects", "network": false, "allow_full_access": false },
+    { "path": "F:\\Projects\\MyGame", "network": true, "check_command": "npm test", "asset_preset": "unreal", "protected_paths": ["Config/**", "*.uproject"] }
   ],
   "max_parallel": 2,
   "task_timeout_minutes": 60,
+  "stall_minutes": 20,
+
+  "check_command": null,
+  "check_retries": 1,
+  "check_timeout_minutes": 10,
+  "approval_gate": { "efforts": ["xhigh"], "max_minutes": 45, "max_usage_percent": 10 },
 
   "default_model": null,
   "default_effort": "medium",
