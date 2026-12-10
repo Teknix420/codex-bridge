@@ -507,6 +507,11 @@ function memoryFor(a, p) {
 async function finishCall(id, waitSeconds, warning) {
   const t = waitSeconds ? await waitFor(id, waitSeconds) : mustTask(id);
   const out = { task: brief(t), note: hint(t) };
+  // A finished task has refreshed the usage snapshot, so re-check instead of passing on a stale note.
+  if (warning && !['queued', 'running'].includes(t.status)) {
+    const g = L.guard(S.loadConfig());
+    warning = g.warning || null;
+  }
   if (warning) out.usage_warning = warning;
   return out;
 }
