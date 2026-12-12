@@ -37,7 +37,9 @@ const same = (a, b) => {
 
 function list(cfg) {
   const folders = (cfg.allowed_folders || []).map((f) => (typeof f === 'string' ? { path: f } : f));
-  if (!folders.length) return console.log('No approved folders. Codex cannot run any task until you add one.');
+  const follow = cfg.follow_claude_project !== false;
+  console.log(follow ? 'Codex may always work in the project Claude Code has open (follow_claude_project).' : 'Following Claude\'s project is OFF (follow_claude_project: false).');
+  if (!folders.length) return console.log(follow ? 'No extra approved folders.' : 'No approved folders. Codex cannot run any task until you add one.');
   console.log(`Approved folders (${S.CONFIG_FILE}):`);
   for (const f of folders) {
     const flags = [f.network ? 'network ON' : 'network off', f.allow_full_access ? 'FULL ACCESS allowed' : null, f.check_command ? `check: ${f.check_command}` : null]

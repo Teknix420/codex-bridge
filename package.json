@@ -6,7 +6,7 @@
   "description": "Claude Code plugin: hand tasks to the local Codex CLI.",
   "scripts": {
     "start": "node server/server.js",
-    "test": "node test/smoke.js --no-codex && node test/dashboard.js && node test/features.js",
+    "test": "node test/smoke.js --no-codex && node test/dashboard.js && node test/features.js && node test/project.js",
     "dashboard": "node server/dashboard.js",
     "test:codex": "node test/smoke.js && node test/worktree.js && node test/extras.js"
   },

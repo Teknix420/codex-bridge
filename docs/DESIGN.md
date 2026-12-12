@@ -49,7 +49,8 @@ Claude session ──stdio MCP──> server/server.js ──spawn detached─�
 `queued → running → succeeded | failed | cancelled`, then review: `pending → approved |
 changes_requested | rejected`.
 
-1. **Gate** (`prepare`): folder must be in `allowed_folders`; sandbox allowed for it; Codex usage
+1. **Gate** (`prepare`): `cwd` defaults to Claude's current project; the folder must be in
+   `allowed_folders` or inside Claude's current project; sandbox allowed for it; Codex usage
    above the floor.
 2. **Brief**: preamble (rules, report format, `MEMORY:` convention) + shared memory + template +
    the task.
@@ -77,7 +78,15 @@ changes_requested | rejected`.
 
 ## Safety model
 
-- **Approved folders, one-time grant.** The user lists folders in `~/.codex-bridge/config.json`,
+- **Claude's current project.** The server asks Claude Code for its roots (`roots/list`) when a
+  task starts and caches the answer until `notifications/roots/list_changed`, falling back to
+  `CLAUDE_PROJECT_DIR`. A folder inside one of those roots is approved with a fixed rule
+  (workspace-write at most, no network, no full access), unless `follow_claude_project` is false.
+  The roots come from the client, never from tool arguments, so Claude cannot point Codex
+  somewhere it is not already working. Drive roots and the home folder are excluded. This gives
+  Codex no reach beyond what Claude Code already has in that folder, and it means the plugin works
+  in any project with no install-time folder.
+- **Approved folders, one-time grant.** The user lists extra folders in `~/.codex-bridge/config.json`,
   by hand or with `folders.ps1` (needs a typed yes in an interactive terminal, so agents' non-interactive shells are refused).
   Tools can read but never change this file, so Claude cannot widen its own reach. No per-task
   prompts: tasks run non-interactively inside that boundary.

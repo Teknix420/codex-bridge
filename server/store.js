@@ -151,9 +151,12 @@ function runningCount() {
 
 // User-edited config: <home>/config.json. Claude cannot change it through the tools, so the
 // allowlist is the user's one-time grant of which folders Codex may work in.
+// Besides that list, Codex may work in the project Claude Code itself has open (see claudeRule),
+// unless the user turns that off with "follow_claude_project": false.
 const CONFIG_FILE = path.join(HOME, 'config.json');
 const CONFIG_EXAMPLE = {
-  allowed_folders: [{ path: 'F:\\Projects', network: false, allow_full_access: false }],
+  allowed_folders: [],
+  follow_claude_project: true,
   max_parallel: 2,
 };
 
@@ -173,17 +176,42 @@ function norm(p) {
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
-// Returns the most specific allowed_folders entry containing dir, or null.
-function folderRule(dir) {
+function inside(dir, root) {
   const d = norm(dir);
+  const r = norm(root);
+  return d === r || d.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+}
+
+// Folders too broad to approve just because Claude was started there: a drive or filesystem
+// root, or the user's home folder itself. Those still work if the user lists them in config.
+function tooBroad(dir) {
+  const r = path.resolve(dir);
+  return path.parse(r).root === r || norm(r) === norm(os.homedir());
+}
+
+// The rule for a folder inside the project Claude Code has open right now (its MCP roots, or
+// CLAUDE_PROJECT_DIR). Same limits as a default allowed_folders entry: workspace-write at most,
+// no network, never full access. Claude already edits that folder itself, so Codex gets no
+// reach Claude does not have.
+function claudeRule(dir, claudeRoots, cfg) {
+  if ((cfg || loadConfig()).follow_claude_project === false) return null;
   let best = null;
-  for (const f of loadConfig().allowed_folders) {
-    const root = norm(f.path);
-    if (d === root || d.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) {
-      if (!best || root.length > norm(best.path).length) best = f;
-    }
+  for (const root of claudeRoots || []) {
+    if (!root || !path.isAbsolute(root) || tooBroad(root) || !inside(dir, root)) continue;
+    if (!best || norm(root).length > norm(best).length) best = root;
   }
-  return best;
+  return best ? { path: path.resolve(best), network: false, allow_full_access: false, from_claude_project: true } : null;
+}
+
+// Returns the most specific allowed_folders entry containing dir; failing that, the rule for
+// Claude's current project if dir is inside it; or null.
+function folderRule(dir, claudeRoots) {
+  const cfg = loadConfig();
+  let best = null;
+  for (const f of cfg.allowed_folders) {
+    if (inside(dir, f.path) && (!best || norm(f.path).length > norm(best.path).length)) best = f;
+  }
+  return best || claudeRule(dir, claudeRoots, cfg);
 }
 
 function maxParallel() {
@@ -208,6 +236,8 @@ module.exports = {
   CONFIG_EXAMPLE,
   loadConfig,
   folderRule,
+  claudeRule,
+  tooBroad,
   maxParallel,
   HOME,
   TASKS,

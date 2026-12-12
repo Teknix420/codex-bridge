@@ -46,7 +46,8 @@ yourself.
 - Finished-task notices at the start of Claude's next turn, token usage stats, self-test.
 
 **Safety**
-- **Approved folders**: you grant folders yourself; Claude and Codex cannot widen the list.
+- **Follows Claude's project**: Codex works in the project Claude Code has open, and follows
+  it when you switch projects. Anything else needs a folder you approve yourself.
 - **Usage guard**: reads Codex's real remaining allowance and refuses new work under 5%.
 - **Review step**: Claude must review, test and record a verdict before calling work done.
 - Branch isolation (git worktrees), snapshots and one-step rollback, protected paths, dry runs,
@@ -78,21 +79,9 @@ command line for each task.
 
 ## Install, update, uninstall
 
-**1. Create the config.** CodexBridge refuses every task until you approve at least one folder.
-Clone this repository, then from the clone run (PowerShell):
-
-```powershell
-.\folders.ps1 add "F:\Projects"
-```
-
-or on macOS/Linux:
-
-```sh
-node scripts/folders.js add ~/Projects
-```
-
-Each change asks you to type `yes`, so only you can approve folders. See
-[Approving folders](#approving-folders).
+**1. No folder setup needed.** Codex works in whatever project Claude Code has open, so a fresh
+install works in any project. Approve extra folders only if you want Codex to reach outside the
+current project (see [Approving folders](#approving-folders)).
 
 **2. Install the plugin.** From the Claude plugin directory once it is listed there, or from
 this repository inside Claude Code:
@@ -108,8 +97,10 @@ Restart open Claude sessions, then run `/codex-bridge:codex-selftest`.
 registers the clone as a local marketplace):
 
 ```powershell
-.\install.ps1 -Folder "F:\Projects"
+.\install.ps1
 ```
+
+(`-Folder "D:\Code"` also approves that folder for every session.)
 
 then `.\install.ps1 -Update` after pulling changes.
 
@@ -119,7 +110,17 @@ Delete `~/.codex-bridge` to remove all task history, memory and config.
 
 ## Approving folders
 
-Codex only ever works inside folders you approved. Manage them yourself with:
+Codex works in two kinds of folder:
+
+1. **The project Claude Code has open right now.** CodexBridge asks Claude Code for it each time
+   a task starts (the MCP `roots/list` request, falling back to `CLAUDE_PROJECT_DIR`), so when you
+   switch Claude to another project, Codex follows. A task that gives no `cwd` runs in that
+   project's main folder. These tasks get the safe defaults: `workspace-write`, no network, never
+   full access. A drive root or your home folder is never approved this way. Turn it off with
+   `"follow_claude_project": false` in the config.
+2. **Folders you approved yourself**, for anything outside the current project or to give a
+   folder network access, full access, a `check_command` and so on. Your entry wins over the
+   defaults above. Manage them yourself with:
 
 ```powershell
 .\folders.ps1 list
@@ -251,7 +252,8 @@ them into the project:
 
 ## Safety model
 
-- **Approved folders**, granted by you only (see above). Paths outside them are refused.
+- **Folders:** the project Claude Code has open (asked of Claude Code at task time, never from a
+  tool argument), plus folders you approved yourself (see above). Paths outside them are refused.
 - **Sandbox per task:** `workspace-write` by default (writes only in the task folder, network
   off unless the folder allows it). `danger-full-access` is refused unless the folder entry has
   `allow_full_access`.
@@ -323,12 +325,13 @@ Claude can also produce it with `codex_dashboard`.
 ## Configuration reference
 
 `~/.codex-bridge/config.json` (`CODEX_BRIDGE_HOME` moves the whole folder). All keys are
-optional except `allowed_folders`. A full example is in
+optional. A full example is in
 [config.example.json](config.example.json).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `allowed_folders` | none | Folders Codex may work in. Each: `path`, `network` (false), `allow_full_access` (false), `check_command`, `asset_preset`, `protected_paths` |
+| `follow_claude_project` | true | Let Codex work in the project Claude Code has open (workspace-write, no network) and default `cwd` to it |
+| `allowed_folders` | none | Extra folders Codex may work in. Each: `path`, `network` (false), `allow_full_access` (false), `check_command`, `asset_preset`, `protected_paths` |
 | `max_parallel` | 2 | Codex tasks running at once |
 | `task_timeout_minutes` | 60 | Stop a task after this long |
 | `stall_minutes` | 20 | Stop a task whose Codex prints nothing for this long (0 turns it off) |
@@ -405,7 +408,8 @@ runs the offline checks, including every development helper against a fake Codex
   data, git, Python and the state folder.
 - A failed task: `codex_result` with `include_log: true`, or read
   `~/.codex-bridge/tasks/<id>/runner.log`.
-- "Folder not approved": run `.\folders.ps1 add "<folder>"` yourself.
+- "Folder not approved": the folder is outside the project Claude Code has open. Open that
+  project in Claude Code, or run `.\folders.ps1 add "<folder>"` yourself.
 - "Codex usage is at N% remaining": wait for the reset time it gives, or let Claude do the work.
 - Design notes and findings about the Codex CLI: [docs/DESIGN.md](docs/DESIGN.md).
 

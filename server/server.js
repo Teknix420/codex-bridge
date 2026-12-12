@@ -230,7 +230,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'The full task brief for Codex.' },
-        cwd: { type: 'string', description: 'Absolute path of the folder Codex should work in.' },
+        cwd: { type: 'string', description: 'Absolute path of the folder Codex should work in. Omit it to use the project Claude Code has open right now.' },
         title: { type: 'string', description: 'Short label for the task list.' },
         effort: { type: 'string', enum: S.EFFORTS, description: effortDesc },
         model: { type: 'string', description: 'Optional model override; omit to use Codex\'s configured default.' },
@@ -257,7 +257,7 @@ const TOOLS = [
         ...CHECK_PROPS,
         user_approved: USER_APPROVED,
       },
-      required: ['prompt', 'cwd'],
+      required: ['prompt'],
     },
   },
   {
@@ -267,7 +267,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        cwd: { type: 'string', description: 'Absolute path inside an approved git repository with at least one commit.' },
+        cwd: { type: 'string', description: 'Absolute path inside an approved git repository with at least one commit. Default: the project Claude Code has open.' },
         title: { type: 'string', description: 'Label for the whole group.' },
         shared_context: { type: 'string', description: 'Background every subtask needs (goal of the whole plan, conventions). Prepended to each subtask brief.' },
         subtasks: {
@@ -290,7 +290,7 @@ const TOOLS = [
         ...CHECK_PROPS,
         user_approved: USER_APPROVED,
       },
-      required: ['cwd', 'subtasks'],
+      required: ['subtasks'],
     },
   },
   {
@@ -313,7 +313,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        cwd: { type: 'string', description: 'Absolute path inside an approved git repository.' },
+        cwd: { type: 'string', description: 'Absolute path inside an approved git repository. Default: the project Claude Code has open.' },
         base: { type: 'string', description: 'Git ref to diff against (e.g. main, HEAD~3). Default: HEAD (uncommitted changes only).' },
         focus: { type: 'string', description: 'What to look hardest at, and what the change is meant to do.' },
         effort: { type: 'string', enum: S.EFFORTS, description: 'Default high.' },
@@ -321,7 +321,6 @@ const TOOLS = [
         wait_seconds: { type: 'number' },
         user_approved: USER_APPROVED,
       },
-      required: ['cwd'],
     },
   },
   {
@@ -369,7 +368,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'What to draw: subject, composition, mood, colours, what to leave out (e.g. "no text").' },
-        cwd: { type: 'string', description: 'Absolute path of the project folder (must be approved).' },
+        cwd: { type: 'string', description: 'Absolute path of the project folder (must be approved). Default: the project Claude Code has open.' },
         count: { type: 'number', description: 'How many images, 1-8 (default 1).' },
         name: { type: 'string', description: 'Base name for the files, e.g. "forest-bg".' },
         style: { type: 'string', description: 'Style preset: cinematic-dark, game-concept, ui-icon, pixel-art, texture-tileable, or one from config image_styles.' },
@@ -384,7 +383,7 @@ const TOOLS = [
         requested_by: { type: 'string' },
         wait_seconds: { type: 'number' },
       },
-      required: ['prompt', 'cwd'],
+      required: ['prompt'],
     },
   },
   {
@@ -449,7 +448,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['global', 'project', 'all'] },
-        project: { type: 'string', description: 'Absolute folder path (any folder inside the repo works).' },
+        project: { type: 'string', description: 'Absolute folder path (any folder inside the repo works). Default: the project Claude Code has open.' },
         key: { type: 'string' },
       },
       required: ['scope'],
@@ -463,7 +462,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['global', 'project'] },
-        project: { type: 'string' },
+        project: { type: 'string', description: 'Absolute folder path. Default: the project Claude Code has open.' },
         key: { type: 'string', description: 'Note name, e.g. "conventions", "build-commands".' },
         content: { type: 'string' },
         mode: { type: 'string', enum: ['replace', 'append'] },
@@ -537,6 +536,70 @@ const TOOLS = [
   },
 ];
 
+// ---------- Claude's current project ----------
+// Asked of Claude Code at call time (MCP roots/list), so when Claude moves to another project
+// Codex follows. Older clients without roots: CLAUDE_PROJECT_DIR, which Claude Code sets for the
+// server when it starts it.
+let clientRoots = false; // client declared the roots capability
+let rootsCache = null; // { roots: [...] } until Claude Code says the list changed
+let nextOutId = 1;
+const outgoing = new Map();
+
+function askClient(method, params, ms = 5000) {
+  const id = `cb-${nextOutId++}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      outgoing.delete(id);
+      reject(new Error(`${method} timed out`));
+    }, ms);
+    outgoing.set(id, (msg) => {
+      clearTimeout(timer);
+      outgoing.delete(id);
+      if (msg.error) reject(new Error(msg.error.message || `${method} failed`));
+      else resolve(msg.result);
+    });
+    send({ jsonrpc: '2.0', id, method, params: params || {} });
+  });
+}
+
+function rootPath(uri) {
+  try {
+    if (!/^file:/i.test(uri)) return null;
+    return require('url').fileURLToPath(uri);
+  } catch {
+    return null;
+  }
+}
+
+// Returns { roots: [absolute folders, main project first], source }.
+async function claudeProject() {
+  if (clientRoots) {
+    if (!rootsCache) {
+      try {
+        const r = await askClient('roots/list');
+        const roots = ((r && r.roots) || []).map((x) => rootPath(x && x.uri)).filter(Boolean).map((x) => path.resolve(x));
+        rootsCache = { roots, source: 'Claude Code (roots/list)' };
+      } catch {
+        rootsCache = null;
+      }
+    }
+    if (rootsCache && rootsCache.roots.length) return rootsCache;
+  }
+  const env = process.env.CLAUDE_PROJECT_DIR;
+  if (env && path.isAbsolute(env)) return { roots: [path.resolve(env)], source: 'CLAUDE_PROJECT_DIR' };
+  return { roots: [], source: null };
+}
+
+// The folder to use when a tool call gives no cwd: Claude's main project folder.
+async function defaultCwd(cwd) {
+  if (cwd) return cwd;
+  const cp = await claudeProject();
+  if (!cp.roots.length) {
+    throw new Error('cwd was not given and Claude Code did not report a current project. Pass cwd (an absolute folder path).');
+  }
+  return cp.roots[0];
+}
+
 function checkCwd(cwd) {
   if (!cwd || !path.isAbsolute(cwd)) throw new Error('cwd must be an absolute path.');
   if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`Folder does not exist: ${cwd}`);
@@ -585,14 +648,19 @@ function usageGate(cfg) {
 }
 
 // Checks shared by every task-starting tool: folder approved, sandbox allowed, usage above floor.
-function prepare(a, cwdIn, sandbox) {
-  const cwd = checkCwd(cwdIn);
+// cwdIn defaults to Claude's current project. Folders are approved by the user's allowed_folders
+// list, or by being inside the project Claude Code has open (unless follow_claude_project is false).
+async function prepare(a, cwdIn, sandbox) {
+  const cwd = checkCwd(await defaultCwd(cwdIn));
   if (!S.SANDBOXES.includes(sandbox)) throw new Error(`sandbox must be one of ${S.SANDBOXES.join(', ')}`);
   const cfg = S.loadConfig();
-  const rule = S.folderRule(cwd);
+  const project = await claudeProject();
+  const rule = S.folderRule(cwd, project.roots);
   if (!rule) {
+    const follow = cfg.follow_claude_project === false ? ' (following Claude\'s project is turned off)' : project.roots.length ? '' : ' (Claude Code reported no current project)';
     throw new Error(
       `Folder not approved for Codex: ${cwd}\nApproved folders: ${cfg.allowed_folders.map((f) => f.path).join(', ') || '(none)'}\n` +
+        `Claude's current project: ${project.roots.join(', ') || '(none)'}${follow}\n` +
         `Ask the user to approve it themselves by running, in PowerShell from the CodexBridge folder: .\\folders.ps1 add "${cwd}" (or edit "allowed_folders" in ${S.CONFIG_FILE}). Do not run that command yourself.`
     );
   }
@@ -600,7 +668,7 @@ function prepare(a, cwdIn, sandbox) {
     throw new Error(`sandbox "danger-full-access" is not allowed for ${rule.path} (set allow_full_access in ${S.CONFIG_FILE}).`);
   }
   const gate = usageGate(cfg);
-  return { cwd, cfg, rule, sandbox, gate };
+  return { cwd, cfg, rule, sandbox, gate, roots: project.roots };
 }
 
 function baseTask(a, p, extra) {
@@ -805,7 +873,7 @@ const handlers = {
     if (!a.prompt || !String(a.prompt).trim()) throw new Error('prompt is required.');
     const tpl = a.template ? TEMPLATES[a.template] : null;
     if (a.template && !tpl) throw new Error(`Unknown template ${a.template}. Use codex_templates.`);
-    const p = prepare(a, a.cwd, a.dry_run ? 'read-only' : a.sandbox || (tpl && tpl.sandbox) || 'workspace-write');
+    const p = await prepare(a, a.cwd, a.dry_run ? 'read-only' : a.sandbox || (tpl && tpl.sandbox) || 'workspace-write');
     const task = baseTask(a, p, {
       effort: checkEffort(a.effort || tplEffort(a.template, p.cfg) || p.cfg.default_effort),
       template: a.template || null,
@@ -823,14 +891,13 @@ const handlers = {
 
   async codex_image(a) {
     if (!a.prompt || !String(a.prompt).trim()) throw new Error('prompt is required.');
-    if (!a.cwd) throw new Error('cwd (the project folder) is required.');
-    const p = prepare(a, a.cwd, 'read-only');
+    const p = await prepare(a, a.cwd, 'read-only');
     const presets = { ...ASSET_PRESETS, ...(p.cfg.asset_presets || {}) };
     const presetName = a.asset_preset || p.rule.asset_preset || p.cfg.default_asset_preset || 'default';
     const preset = presets[presetName];
     if (!preset) throw new Error(`Unknown asset_preset ${presetName}. Presets: ${Object.keys(presets).join(', ')}`);
     const outDir = path.resolve(M.projectRoot(p.cwd), a.out_dir || preset.images_dir);
-    if (!S.folderRule(outDir)) throw new Error(`out_dir is not inside an approved folder: ${outDir}`);
+    if (!S.folderRule(outDir, p.roots)) throw new Error(`out_dir is not inside an approved folder: ${outDir}`);
     const count = Math.min(Math.max(parseInt(a.count || 1, 10) || 1, 1), 8);
     const styles = { ...IMAGE_STYLES, ...(p.cfg.image_styles || {}) };
     if (a.style && !styles[a.style]) throw new Error(`Unknown style ${a.style}. Styles: ${Object.keys(styles).join(', ')}`);
@@ -1014,7 +1081,29 @@ const handlers = {
       cfg = { allowed_folders: [] };
     }
     const missing = cfg.allowed_folders.filter((f) => !fs.existsSync(f.path)).map((f) => f.path);
-    add('approved folders', cfg.allowed_folders.length > 0 && !missing.length, cfg.allowed_folders.length ? (missing.length ? `Missing: ${missing.join(', ')}` : cfg.allowed_folders.map((f) => f.path).join(', ')) : 'None: no task can run until you add one.');
+    const follow = cfg.follow_claude_project !== false;
+    add(
+      'approved folders',
+      (cfg.allowed_folders.length > 0 || follow) && !missing.length,
+      cfg.allowed_folders.length
+        ? missing.length
+          ? `Missing: ${missing.join(', ')}`
+          : cfg.allowed_folders.map((f) => f.path).join(', ')
+        : follow
+          ? 'None listed: Codex works in the project Claude Code has open.'
+          : 'None, and following Claude\'s project is off: no task can run until you add one.'
+    );
+    const cp = await claudeProject();
+    const usable = cp.roots.filter((r) => !S.tooBroad(r));
+    add(
+      "Claude's current project",
+      !follow || !cp.roots.length || usable.length > 0,
+      !follow
+        ? 'Not followed (follow_claude_project is false in config): only allowed_folders are approved.'
+        : cp.roots.length
+          ? `${cp.roots.join(', ')} (from ${cp.source})${usable.length < cp.roots.length ? '. A drive root or your home folder is never approved this way: open a project folder in Claude Code, or list it in allowed_folders.' : ''}`
+          : 'Not reported (fine when the self-test runs outside Claude Code). Tasks then need cwd inside allowed_folders.'
+    );
     const u = L.read();
     add('usage readable', u.known, u.known ? `${u.remaining_percent}% remaining, as of ${u.as_of}` : u.note);
     try {
@@ -1130,7 +1219,7 @@ const handlers = {
       if (!st || !String(st.prompt || '').trim() || !String(st.title || '').trim()) throw new Error('Each subtask needs a title and a prompt.');
       if (st.template && !TEMPLATES[st.template]) throw new Error(`Unknown template ${st.template}.`);
     }
-    const p = prepare(a, a.cwd, 'workspace-write');
+    const p = await prepare(a, a.cwd, 'workspace-write');
     const plans = subs.map((st) => ({ ...st, effort: checkEffort(st.effort || a.effort || tplEffort(st.template, p.cfg) || p.cfg.default_effort) }));
     const total = approvalGate(p.cfg, plans.map((st) => estimate({ effort: st.effort, template: st.template })), a);
     const gid = `g${S.newId().slice(1)}`;
@@ -1253,7 +1342,7 @@ const handlers = {
   },
 
   async codex_second_opinion(a) {
-    const cwd = checkCwd(a.cwd);
+    const cwd = checkCwd(await defaultCwd(a.cwd));
     let diff;
     let untracked = '';
     const base = a.base || 'HEAD';
@@ -1388,18 +1477,21 @@ const handlers = {
     const scopes = a.scope === 'all' ? ['global', 'project'] : [a.scope];
     const notes = [];
     for (const s of scopes) {
-      if (s === 'project' && !a.project) continue;
-      notes.push(...M.read(s, a.project, a.key));
+      const proj = s === 'project' ? a.project || (await claudeProject()).roots[0] : a.project;
+      if (s === 'project' && !proj) continue;
+      notes.push(...M.read(s, proj, a.key));
     }
     return { notes };
   },
 
   async memory_write(a) {
-    return M.write(a.scope, a.project, a.key, a.content, a.mode || 'replace', a.author || 'claude');
+    const proj = a.scope === 'project' ? await defaultCwd(a.project) : a.project;
+    return M.write(a.scope, proj, a.key, a.content, a.mode || 'replace', a.author || 'claude');
   },
 
   async memory_delete(a) {
-    return { deleted: M.remove(a.scope, a.project, a.key) };
+    const proj = a.scope === 'project' ? await defaultCwd(a.project) : a.project;
+    return { deleted: M.remove(a.scope, proj, a.key) };
   },
 };
 
@@ -1423,11 +1515,17 @@ function send(msg) {
 
 async function handle(msg) {
   const { id, method, params } = msg;
+  if (!method) {
+    if (outgoing.has(id)) outgoing.get(id)(msg); // Claude Code answering our roots/list
+    return;
+  }
   const isRequest = id !== undefined && id !== null;
   try {
     let result;
     switch (method) {
       case 'initialize':
+        clientRoots = !!(params && params.capabilities && params.capabilities.roots);
+        rootsCache = null;
         result = {
           protocolVersion: (params && params.protocolVersion) || '2025-06-18',
           capabilities: { tools: {} },
@@ -1454,6 +1552,9 @@ async function handle(msg) {
         }
         break;
       }
+      case 'notifications/roots/list_changed':
+        rootsCache = null; // Claude moved to another project or added a folder: ask again next time
+        return;
       default:
         if (!isRequest) return; // notifications such as notifications/initialized
         throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });

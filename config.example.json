@@ -1,8 +1,8 @@
 {
   "allowed_folders": [
-    { "path": "F:\\Projects", "network": false, "allow_full_access": false },
-    { "path": "F:\\Projects\\MyGame", "network": true, "check_command": "npm test", "asset_preset": "unreal", "protected_paths": ["Config/**", "*.uproject"] }
+    { "path": "D:\\Code\\MyGame", "network": true, "check_command": "npm test", "asset_preset": "unreal", "protected_paths": ["Config/**", "*.uproject"] }
   ],
+  "follow_claude_project": true,
   "max_parallel": 2,
   "task_timeout_minutes": 60,
   "stall_minutes": 20,

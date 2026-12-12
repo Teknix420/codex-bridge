@@ -1,9 +1,10 @@
 # CodexBridge setup, in one step: creates your config (if missing), runs the self-test, and
 # registers + installs the plugin in Claude Code. It does not change Codex's settings.
-#   .\install.ps1                 first install (approved folder defaults to F:\Projects)
+#   .\install.ps1                 first install: Codex works in whatever project Claude Code has open
+#   .\install.ps1 -Folder D:\Code  also approve D:\Code (and everything under it) for any session
 #   .\install.ps1 -Update         pick up a new version after pulling/editing this folder
 #   .\install.ps1 -SkipRegister   only config + self-test
-param([string]$Folder = "F:\Projects", [switch]$Update, [switch]$SkipRegister)
+param([string]$Folder, [switch]$Update, [switch]$SkipRegister)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -19,7 +20,8 @@ if (Test-Path $config) {
   Write-Host "Keeping existing config: $config"
 } else {
   $cfg = [ordered]@{
-    allowed_folders      = @(@{ path = $Folder; network = $false; allow_full_access = $false })
+    allowed_folders      = @(if ($Folder) { @{ path = (Resolve-Path $Folder).Path; network = $false; allow_full_access = $false } })
+    follow_claude_project = $true
     max_parallel         = 2
     task_timeout_minutes = 60
     default_effort       = "medium"
@@ -31,7 +33,8 @@ if (Test-Path $config) {
   }
   $json = $cfg | ConvertTo-Json -Depth 5
   [System.IO.File]::WriteAllText($config, $json, (New-Object System.Text.UTF8Encoding $false))
-  Write-Host "Created $config (approved folder: $Folder). See config.example.json for every option."
+  $what = if ($Folder) { "the project Claude Code has open, plus $Folder" } else { "the project Claude Code has open" }
+  Write-Host "Created $config (Codex may work in $what). See config.example.json for every option."
 }
 
 Write-Host "`nSelf-test:"
