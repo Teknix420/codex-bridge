@@ -5,4 +5,4 @@
 #   .\folders.ps1 network "F:\Projects\MyGame" on|off
 #   .\folders.ps1 full-access "F:\Projects\MyGame" on|off
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-node (Join-Path $root "bin\folders.js") @args
+node (Join-Path $root "scripts\folders.js") @args

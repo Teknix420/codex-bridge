@@ -1024,7 +1024,7 @@ const handlers = {
       add('git', false, 'git not on PATH: worktree isolation and rollback are unavailable.');
     }
     try {
-      execFileSync(cfg.python || 'python', ['-c', 'import PIL'], { windowsHide: true, stdio: 'ignore', timeout: 20000 });
+      execFileSync(cfg.python || 'python', [path.join(__dirname, 'imgtool.py'), '--check'], { windowsHide: true, stdio: 'ignore', timeout: 20000 });
       add('python + Pillow', true, 'image resizing available');
     } catch {
       add('python + Pillow', false, 'Image resizing (target_size) unavailable; everything else works.');

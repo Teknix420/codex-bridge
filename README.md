@@ -1,11 +1,17 @@
 # CodexBridge
 
+<img src=".claude-plugin/icon.png" alt="CodexBridge icon" width="96">
+
 A Claude Code plugin that lets Claude hand coding and image tasks to **Codex** (OpenAI's coding
 agent CLI) running on your own PC, then track, test, review, merge and undo them. Any Claude
 session with the plugin (project coordinators, threads, the desktop app, the CLI) can use it,
 and a bundled skill teaches Claude when to delegate and how to check the result.
 
 Claude stays responsible for the work: every Codex task ends in a Claude review.
+
+CodexBridge is an independent community plugin. It is not made, endorsed or supported by
+OpenAI or Anthropic. "Codex" refers to the OpenAI Codex CLI, which you install and sign in to
+yourself.
 
 ## Contents
 
@@ -20,12 +26,14 @@ Claude stays responsible for the work: every Codex task ends in a Claude review.
 - [Shared memory](#shared-memory)
 - [Images](#images)
 - [Safety model](#safety-model)
+- [Privacy and data handling](#privacy-and-data-handling)
 - [Dashboard](#dashboard)
 - [Configuration reference](#configuration-reference)
 - [Tool reference](#tool-reference)
 - [Files and state](#files-and-state)
 - [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
+- [License](#license)
 
 ## Features
 
@@ -60,7 +68,8 @@ Claude stays responsible for the work: every Codex task ends in a Claude review.
 
 - Windows, macOS or Linux with **Node 18+** and **git**.
 - The **Codex CLI**, signed in (`codex` works in a terminal).
-- **Claude Code** (desktop app or CLI).
+- **Claude Code** (desktop app or CLI). The plugin drives programs on your own computer, so it
+  does not work in Claude on the web, claude.ai chat or Cowork.
 - Optional: Python with Pillow, only for resizing images.
 - Optional: GitHub CLI (`gh`, signed in), only for opening pull requests.
 
@@ -69,34 +78,44 @@ command line for each task.
 
 ## Install, update, uninstall
 
-In PowerShell, from this folder:
+**1. Create the config.** CodexBridge refuses every task until you approve at least one folder.
+Clone this repository, then from the clone run (PowerShell):
+
+```powershell
+.\folders.ps1 add "F:\Projects"
+```
+
+or on macOS/Linux:
+
+```sh
+node scripts/folders.js add ~/Projects
+```
+
+Each change asks you to type `yes`, so only you can approve folders. See
+[Approving folders](#approving-folders).
+
+**2. Install the plugin.** From the Claude plugin directory once it is listed there, or from
+this repository inside Claude Code:
+
+```
+/plugin marketplace add Teknix420/codex-bridge
+/plugin install codex-bridge@codex-bridge-local
+```
+
+Restart open Claude sessions, then run `/codex-bridge:codex-selftest`.
+
+**Windows one-step install** from a clone (creates the config, runs the self-test, and
+registers the clone as a local marketplace):
 
 ```powershell
 .\install.ps1 -Folder "F:\Projects"
 ```
 
-This creates `~/.codex-bridge/config.json` with that folder approved, runs the self-test, and
-registers and installs the plugin in Claude Code. If the `claude` CLI is not on your PATH, it
-prints the two commands to run inside Claude Code instead:
+then `.\install.ps1 -Update` after pulling changes.
 
-```
-/plugin marketplace add <this folder>
-/plugin install codex-bridge@codex-bridge-local
-```
-
-Restart open Claude sessions, then try `/codex-bridge:codex-selftest`.
-
-**Update** after pulling or editing this folder:
-
-```powershell
-.\install.ps1 -Update
-```
-
-then restart Claude sessions (or run `/reload-plugins`).
-
-**Uninstall:** `claude plugin uninstall codex-bridge@codex-bridge-local`, then
-`claude plugin marketplace remove codex-bridge-local`. Delete `~/.codex-bridge` to remove all
-task history, memory and config.
+**Uninstall:** `claude plugin uninstall codex-bridge`, then remove the marketplace you added
+(`claude plugin marketplace remove codex-bridge-local`).
+Delete `~/.codex-bridge` to remove all task history, memory and config.
 
 ## Approving folders
 
@@ -251,6 +270,44 @@ them into the project:
 - **Review gate:** tasks stay "review pending" until Claude records a verdict, and approval
   requires saying what was tested.
 
+## Privacy and data handling
+
+Everything below happens on your own computer. CodexBridge has no server, no telemetry, no
+analytics and no network listener of its own.
+
+**What it runs**
+- The **Codex CLI** (`codex exec`), with the task prompt you or Claude wrote, in an approved
+  folder. Codex sends that prompt, and the files it reads, to OpenAI under your own Codex
+  account and OpenAI's terms. This is the only way task content leaves your computer.
+- **git**, to make worktrees, snapshots, commits and rollbacks in your repositories.
+- **git push** and the **GitHub CLI** (`gh`), only for `codex_pr`, only after a task was
+  approved and you said yes. They push the task branch and open a pull request with your own
+  git and `gh` sign-ins.
+- **Python** with Pillow (`server/imgtool.py`), only to resize generated images.
+- The check command you set (`check_command`, such as `npm test`), run through your shell
+  after a task, only if you configured one.
+
+**What it reads**
+- `~/.codex-bridge/config.json` (your settings and approved folders).
+- Codex's own session logs in `~/.codex/sessions/`, only to read the `rate_limits` field so the
+  usage guard knows how much allowance you have left. Nothing from them is sent anywhere.
+- Images Codex generated, from `~/.codex/generated_images/`, to copy them into your project.
+
+**What it stores** (in `~/.codex-bridge/`, plain files you can read or delete)
+- For each task: the prompt, Codex's event log and final message, check logs and the review
+  verdict. Kept until you run `codex_cleanup` or delete the folder.
+- Shared Claude/Codex memory notes you or Claude wrote, kept until deleted.
+- A generated `dashboard.html`.
+
+**What it sends**
+- Nothing by itself. Task content reaches OpenAI only through the Codex CLI, and GitHub only
+  through `git push` and `gh` when you approve a pull request. It never reads or forwards API keys or tokens;
+  Codex and `gh` use their own sign-ins.
+
+**Who can use it**
+- Only Claude sessions on your computer with the plugin enabled: the server talks over stdio to
+  the Claude process that started it. It is a developer tool and is not intended for children.
+
 ## Dashboard
 
 A self-contained local HTML page with every task (status, review, check result, tokens,
@@ -323,7 +380,7 @@ server/memory.js      shared memory
 server/dashboard.js   HTML dashboard
 server/templates.js   task templates
 server/imgtool.py     image resizing
-bin/folders.js        approved-folder manager (folders.ps1 wraps it)
+scripts/folders.js    approved-folder manager (folders.ps1 wraps it)
 hooks/notify.js       tells Claude about finished tasks
 skills/, commands/    the bundled skill and slash commands
 ```
@@ -351,3 +408,7 @@ runs the offline checks, including every development helper against a fake Codex
 - "Folder not approved": run `.\folders.ps1 add "<folder>"` yourself.
 - "Codex usage is at N% remaining": wait for the reset time it gives, or let Claude do the work.
 - Design notes and findings about the Codex CLI: [docs/DESIGN.md](docs/DESIGN.md).
+
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 Pastor Gray.
