@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "CodexBridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Hand coding and image tasks to the Codex CLI on your own PC: background task queue, worktree isolation, shared Claude/Codex memory, usage floor, review step, rollback.",
   "author": { "name": "Pastor Gray", "url": "https://github.com/Teknix420" },
   "homepage": "https://github.com/Teknix420/codex-bridge",
