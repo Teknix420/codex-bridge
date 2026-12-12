@@ -57,6 +57,9 @@ folders is the user's decision, by design.
 Templates (`codex_templates`) set sensible effort and sandbox: `bugfix`, `feature`, `tests`,
 `refactor`, `review` (read-only), `investigate` (read-only).
 
+The user may cap effort with `max_effort`: a task that shows an `effort_note` ran lower than you
+asked. Respect the cap; don't try to work around it.
+
 ## 5. Isolation and safety
 
 - `isolation: "worktree"` (repo with at least one commit): Codex works on branch

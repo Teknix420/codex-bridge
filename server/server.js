@@ -74,6 +74,15 @@ function makeWorktree(task, cwd) {
   return { worktree: wt, branch, base_commit: base, repo: top, cwd: path.join(wt, rel) };
 }
 
+function canWorktree(cwd) {
+  try {
+    execFileSync('git', ['-C', cwd, 'rev-parse', '--verify', 'HEAD'], { windowsHide: true, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function launch(task, promptText) {
   S.ensureDirs();
   const dir = S.taskDir(task.id);
@@ -106,6 +115,7 @@ function brief(t) {
     status: t.status,
     cwd: t.cwd,
     effort: t.effort,
+    ...(t.effort_requested ? { effort_note: `Asked for ${t.effort_requested}; lowered to ${t.effort} by max_effort in config.json.` } : {}),
     model: t.model || '(Codex default)',
     sandbox: t.sandbox,
     requested_by: t.requested_by || null,
@@ -206,7 +216,7 @@ function killTree(pid) {
 // ---------- tools ----------
 
 const effortDesc =
-  'Reasoning effort: "low" for trivial edits, "medium" (default) for normal work, "high" for hard bugs or design-heavy work, "xhigh" only when truly needed.';
+  'Reasoning effort: "low" for trivial edits, "medium" (default) for normal work, "high" for hard bugs or design-heavy work, "xhigh" only when truly needed The user\'s max_effort setting may lower it.';
 
 const CHECK_PROPS = {
   check_command: {
@@ -237,7 +247,7 @@ const TOOLS = [
         sandbox: {
           type: 'string',
           enum: S.SANDBOXES,
-          description: '"workspace-write" (default): may edit files in cwd. "read-only": investigate/review only. "danger-full-access": no sandbox; only when the user asked for it.',
+          description: '"workspace-write" (default unless the user set default_sandbox): may edit files in cwd. "read-only": investigate/review only. "danger-full-access": no sandbox; only when the user asked for it.',
         },
         template: {
           type: 'string',
@@ -248,7 +258,7 @@ const TOOLS = [
           type: 'string',
           enum: ['none', 'worktree'],
           description:
-            '"none" (default): Codex edits cwd directly. "worktree": Codex works in a new git worktree on branch codex/<task id>, leaving your checkout untouched; merge the branch after review. Needs a git repo with a commit.',
+            '"none" (default unless the user set default_isolation): Codex edits cwd directly. "worktree": Codex works in a new git worktree on branch codex/<task id>, leaving your checkout untouched; merge the branch after review. Needs a git repo with a commit.',
         },
         include_memory: { type: 'boolean', description: 'Inject shared global + project memory into the brief (default true).' },
         dry_run: { type: 'boolean', description: 'Read-only: Codex plans the change and reports what it would do, changing nothing.' },
@@ -620,6 +630,22 @@ function checkEffort(e) {
   return map[v];
 }
 
+// Applies the user's "max_effort" cap from config.json: a higher level is lowered to it, and the
+// asked-for level is kept in effort_requested so Claude can see it was lowered.
+function effortFields(e, cfg) {
+  const asked = checkEffort(e);
+  if (!cfg || !cfg.max_effort) return { effort: asked };
+  const cap = checkEffort(cfg.max_effort);
+  return S.EFFORTS.indexOf(asked) > S.EFFORTS.indexOf(cap) ? { effort: cap, effort_requested: asked } : { effort: asked };
+}
+
+// Default sandbox for new tasks from config.json ("default_sandbox"); full access is never a default.
+function defaultSandbox(cfg) {
+  const v = cfg.default_sandbox || 'workspace-write';
+  if (!['read-only', 'workspace-write'].includes(v)) throw new Error(`default_sandbox in ${S.CONFIG_FILE} must be "read-only" or "workspace-write".`);
+  return v;
+}
+
 const IMAGE_STYLES = {
   'cinematic-dark':
     'Dark cinematic photoreal art: near-black navy/violet palette with one saturated accent light, a single strong subject, fine film grain, no text.',
@@ -873,16 +899,18 @@ const handlers = {
     if (!a.prompt || !String(a.prompt).trim()) throw new Error('prompt is required.');
     const tpl = a.template ? TEMPLATES[a.template] : null;
     if (a.template && !tpl) throw new Error(`Unknown template ${a.template}. Use codex_templates.`);
-    const p = await prepare(a, a.cwd, a.dry_run ? 'read-only' : a.sandbox || (tpl && tpl.sandbox) || 'workspace-write');
+    const p = await prepare(a, a.cwd, a.dry_run ? 'read-only' : a.sandbox || (tpl && tpl.sandbox) || defaultSandbox(S.loadConfig()));
     const task = baseTask(a, p, {
-      effort: checkEffort(a.effort || tplEffort(a.template, p.cfg) || p.cfg.default_effort),
+      ...effortFields(a.effort || tplEffort(a.template, p.cfg) || p.cfg.default_effort, p.cfg),
       template: a.template || null,
       dry_run: !!a.dry_run,
       ...checkFor(a, p),
     });
     if (!a.dry_run) approvalGate(p.cfg, [estimate({ effort: task.effort, template: task.template })], a);
-    const isolation = a.isolation || 'none';
-    if (!['none', 'worktree'].includes(isolation)) throw new Error('isolation must be "none" or "worktree".');
+    let isolation = a.isolation || p.cfg.default_isolation || 'none';
+    if (!['none', 'worktree'].includes(isolation)) throw new Error('isolation must be "none" or "worktree" (check default_isolation in config.json).');
+    // A worktree default from config.json falls back to working in place where there is no git repo to branch from.
+    if (isolation === 'worktree' && !a.isolation && !canWorktree(p.cwd)) isolation = 'none';
     if (isolation === 'worktree' && !a.dry_run) Object.assign(task, makeWorktree(task, p.cwd));
     if (p.cfg.review_required !== false && !a.dry_run) task.review = 'pending';
     launch(task, preamble(task, { template: a.template, memoryText: memoryFor(a, p) }) + a.prompt);
@@ -910,7 +938,7 @@ const handlers = {
     const task = baseTask(a, p, {
       kind: 'image',
       title: a.title || `Image: ${String(a.prompt).slice(0, 70)}`,
-      effort: checkEffort(a.effort || p.cfg.image_effort || 'low'),
+      ...effortFields(a.effort || p.cfg.image_effort || 'low', p.cfg),
       attach_images: refs,
       image: { prompt: a.prompt, count, out_dir: outDir, name, pattern: preset.naming, preset: presetName, style: a.style || null, target_size: a.target_size || null, fit: a.fit || 'cover' },
     });
@@ -937,13 +965,14 @@ const handlers = {
     const parent = mustTask(a.task_id);
     if (!S.FINAL.includes(parent.status)) throw new Error(`Task ${parent.id} is still ${parent.status}; wait for it first.`);
     if (!parent.session_id) throw new Error(`Task ${parent.id} has no Codex session to continue (it may have failed to start).`);
-    const gate = usageGate(S.loadConfig());
+    const fcfg = S.loadConfig();
+    const gate = usageGate(fcfg);
     const inherit = ['cwd', 'model', 'sandbox', 'requested_by', 'memory_project', 'network', 'branch', 'worktree', 'base_commit', 'repo', 'protected_paths', 'kind', 'image', 'check_command', 'check_retries', 'group'];
     const task = {
       id: S.newId(),
       title: `Follow-up: ${String(a.prompt).trim().split('\n')[0].slice(0, 70)}`,
       status: 'queued',
-      effort: checkEffort(a.effort || parent.effort),
+      ...effortFields(a.effort || parent.effort_requested || parent.effort, fcfg),
       parent_task: parent.id,
       resume_session: parent.session_id,
       attach_images: (a.reference_images || []).map((r) => path.resolve(r)),
@@ -1056,6 +1085,7 @@ const handlers = {
       can_start_tasks: g.allowed,
       floor_percent: cfg.usage_floor_percent ?? 5,
       warn_percent: cfg.usage_warn_percent ?? 15,
+      max_effort: cfg.max_effort || null,
       message: g.message || g.warning || null,
       stale: g.stale || null,
       ...g.usage,
@@ -1174,8 +1204,8 @@ const handlers = {
       const g = readGroup(a.group);
       const out = { tasks: [] };
       for (const id of g.tasks) {
-        const t = mustTask(id);
-        if (!t.worktree || t.worktree_removed) continue;
+        const t = S.readTask(id);
+        if (!t || !t.worktree || t.worktree_removed) continue;
         try {
           out.tasks.push({ id, ...(await handlers.codex_cleanup({ task_id: id, delete_branch: a.delete_branch, force: a.force })) });
         } catch (e) {
@@ -1220,7 +1250,7 @@ const handlers = {
       if (st.template && !TEMPLATES[st.template]) throw new Error(`Unknown template ${st.template}.`);
     }
     const p = await prepare(a, a.cwd, 'workspace-write');
-    const plans = subs.map((st) => ({ ...st, effort: checkEffort(st.effort || a.effort || tplEffort(st.template, p.cfg) || p.cfg.default_effort) }));
+    const plans = subs.map((st) => ({ ...st, ...effortFields(st.effort || a.effort || tplEffort(st.template, p.cfg) || p.cfg.default_effort, p.cfg) }));
     const total = approvalGate(p.cfg, plans.map((st) => estimate({ effort: st.effort, template: st.template })), a);
     const gid = `g${S.newId().slice(1)}`;
     const titles = plans.map((st, i) => `${i + 1}. ${st.title}`).join('\n');
@@ -1231,6 +1261,7 @@ const handlers = {
     for (const [i, st] of plans.entries()) {
       const task = baseTask({ ...a, title: st.title, prompt: st.prompt }, p, {
         effort: st.effort,
+        ...(st.effort_requested ? { effort_requested: st.effort_requested } : {}),
         template: st.template || null,
         group: gid,
         group_note:
@@ -1453,7 +1484,7 @@ const handlers = {
   async codex_estimate(a) {
     const n = Math.min(Math.max(parseInt(a.count || 1, 10) || 1, 1), 8);
     const cfg = S.loadConfig();
-    const effort = a.effort || tplEffort(a.template, cfg) || cfg.default_effort || 'medium';
+    const effort = effortFields(a.effort || tplEffort(a.template, cfg) || cfg.default_effort || 'medium', cfg).effort;
     const one = estimate({ effort, template: a.template, kind: a.kind });
     const { total, reasons, gate } = gateCheck(cfg, Array(n).fill(one));
     const u = L.read();
@@ -1564,6 +1595,40 @@ async function handle(msg) {
     if (isRequest) send({ jsonrpc: '2.0', id, error: { code: e.code || -32603, message: e.message } });
   }
 }
+
+// Deletes finished task records older than keep_task_days from config.json (0 or unset keeps
+// everything). A clean worktree goes with its record; a task whose worktree has uncommitted changes
+// is kept whole, and branches are never deleted.
+function pruneOldTasks() {
+  const days = Number(S.loadConfig().keep_task_days) || 0;
+  const out = { removed: [], kept_dirty: [] };
+  if (days <= 0) return out;
+  const cutoff = Date.now() - days * 86400000;
+  for (const t of S.listTasks()) {
+    if (!S.FINAL.includes(t.status)) continue;
+    if (!(Date.parse(t.finished_at || t.updated_at || t.created_at) < cutoff)) continue;
+    if (t.worktree && !t.worktree_removed && fs.existsSync(t.worktree)) {
+      try {
+        if (git(t.worktree, ['status', '--porcelain'])) throw new Error('dirty');
+        execFileSync('git', ['-C', t.repo, 'worktree', 'remove', t.worktree], { windowsHide: true, stdio: 'ignore' });
+      } catch {
+        out.kept_dirty.push(t.id);
+        continue;
+      }
+    }
+    fs.rmSync(S.taskDir(t.id), { recursive: true, force: true });
+    out.removed.push(t.id);
+  }
+  return out;
+}
+
+function pruneQuietly() {
+  try {
+    pruneOldTasks();
+  } catch {}
+}
+setTimeout(pruneQuietly, 2000).unref();
+setInterval(pruneQuietly, 6 * 3600 * 1000).unref();
 
 let pending = '';
 let inflight = 0;

@@ -333,10 +333,14 @@ optional. A full example is in
 | `follow_claude_project` | true | Let Codex work in the project Claude Code has open (workspace-write, no network) and default `cwd` to it |
 | `allowed_folders` | none | Extra folders Codex may work in. Each: `path`, `network` (false), `allow_full_access` (false), `check_command`, `asset_preset`, `protected_paths` |
 | `max_parallel` | 2 | Codex tasks running at once |
+| `default_sandbox` | workspace-write | Sandbox when Claude doesn't pick one: `workspace-write` or `read-only` (full access is never a default) |
+| `default_isolation` | none | `worktree` runs every task on its own branch unless Claude asks otherwise; falls back to `none` outside a git repo |
+| `keep_task_days` | 0 (keep all) | Delete finished task records older than this (checked at startup and every 6 hours). Clean worktrees go with them; branches and worktrees with uncommitted changes are kept |
 | `task_timeout_minutes` | 60 | Stop a task after this long |
 | `stall_minutes` | 20 | Stop a task whose Codex prints nothing for this long (0 turns it off) |
 | `default_model` | Codex's own | Model override for every task |
 | `default_effort` | medium | Effort when Claude doesn't pick one |
+| `max_effort` | none | Highest effort any task may use; higher requests (including templates like `review`) are lowered to it, and the task says so |
 | `templates` | | Per-template effort overrides, e.g. `{"review": {"effort": "high"}}` |
 | `check_command` | none | Test/lint command run after every task |
 | `check_retries` | 1 | Automatic fix-up turns when the check fails (0 to 3) |
@@ -344,6 +348,7 @@ optional. A full example is in
 | `approval_gate` | `{"efforts":["xhigh"],"max_minutes":45,"max_usage_percent":10}` | Jobs over these need your OK; `"enabled": false` turns it off |
 | `usage_floor_percent` | 5 | Refuse new tasks below this much Codex usage left |
 | `usage_warn_percent` | 15 | Warn Claude below this |
+| `stale_usage_minutes` | 180 | Say the usage reading is out of date when it is older than this (0 turns it off) |
 | `review_required` | true | Mark tasks "review pending" until Claude records a review |
 | `protected_paths` | `.env`, `**/*.pem`, `**/secrets/**` | Globs Codex must not change (flagged if it does) |
 | `memory.inject` / `memory.max_chars` | true / 12000 | Shared memory in Codex briefs |

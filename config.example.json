@@ -14,10 +14,15 @@
 
   "default_model": null,
   "default_effort": "medium",
+  "max_effort": null,
+  "default_sandbox": "workspace-write",
+  "default_isolation": "none",
   "templates": { "review": { "effort": "high" }, "tests": { "effort": "low" } },
 
   "usage_floor_percent": 5,
   "usage_warn_percent": 15,
+  "stale_usage_minutes": 180,
+  "keep_task_days": 0,
 
   "review_required": true,
   "protected_paths": [".env", "**/*.pem", "**/secrets/**"],

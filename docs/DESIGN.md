@@ -110,7 +110,16 @@ Codex's `/status` shows), taking the tightest window and treating a window whose
 passed as fresh. New tasks are refused under `usage_floor_percent` (default 5) with the reset
 time; queued tasks re-check before starting. Under `usage_warn_percent` (default 15) results
 carry a warning. The snapshot refreshes whenever any Codex session (CLI or app) runs a turn; its
-age is reported.
+age is reported, and flagged as stale past `stale_usage_minutes` (default 180, 0 turns it off).
+
+## User defaults
+
+`max_effort` caps every task's effort (explicit, template or default); a lowered task keeps the
+asked-for level in `effort_requested` and shows an `effort_note`. `default_sandbox` (read-only or
+workspace-write, never full access) and `default_isolation` (none or worktree; worktree falls back
+to none outside a git repo) apply only when Claude passes no value. `keep_task_days` (default 0,
+off) prunes finished task records at startup and every 6 hours; a clean worktree is removed with
+its record, a dirty one keeps the whole task, and branches are never deleted.
 
 ## Shared memory
 

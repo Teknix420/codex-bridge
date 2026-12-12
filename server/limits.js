@@ -124,7 +124,8 @@ function guard(cfg) {
   }
   const out = { allowed: true, usage: u };
   if (u.remaining_percent < warnAt) out.warning = `Codex usage is low: ${u.remaining_percent}% remaining (tasks stop at ${floor}%). Save Codex for the jobs that need it.`;
-  if (u.age_minutes > 180) out.stale = `Usage snapshot is ${u.age_minutes} minutes old; it refreshes when a Codex task runs.`;
+  const staleAfter = cfg.stale_usage_minutes ?? 180;
+  if (staleAfter > 0 && u.age_minutes > staleAfter) out.stale = `Usage snapshot is ${u.age_minutes} minutes old; it refreshes when a Codex task runs.`;
   return out;
 }
 
